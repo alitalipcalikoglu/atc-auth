@@ -1,3 +1,4 @@
+import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
 import { ConfigError, EnvReader, parseApiKeys, parseAudit } from '@atc-web/atc-service-core/config';
 import { EventPublisher } from './events/event-publisher.js';
 
@@ -73,8 +74,8 @@ export class Config {
     const jwtIssuer = r.required('JWT_ISSUER');
     if (!/^https?:\/\/[^\s]+$/.test(jwtIssuer)) throw new ConfigError('JWT_ISSUER must be an absolute http(s) URL');
 
-    const notifyUrl = r.required('NOTIFY_URL').replace(/\/+$/, '');
-    if (!/^https?:\/\/[^\s]+$/.test(notifyUrl)) throw new ConfigError('NOTIFY_URL must be an absolute http(s) URL');
+    // https only; http needs ALLOW_INSECURE_URLS=true (a local install), see EnvReader#url.
+    const notifyUrl = r.url('NOTIFY_URL', { required: true });
     const notifyApiKey = r.required('NOTIFY_API_KEY');
     if (notifyApiKey.length < Config.MIN_SECRET_LENGTH) throw new ConfigError(`NOTIFY_API_KEY must be at least ${Config.MIN_SECRET_LENGTH} characters`);
 
@@ -82,7 +83,7 @@ export class Config {
     if (emailLocale !== 'tr' && emailLocale !== 'en') throw new ConfigError('EMAIL_LOCALE must be tr or en');
 
     return new Config({
-      port: r.integer('PORT', 3002, { min: 1, max: 65535 }),
+      port: r.port('PORT', 3002),
       host: r.optional('HOST') || '0.0.0.0',
       logLevel: r.optional('LOG_LEVEL') || 'info',
       trustProxy: r.boolean('TRUST_PROXY', false),
@@ -125,7 +126,7 @@ export class Config {
       mfaChallengeTtlSec: r.integer('MFA_CHALLENGE_TTL_SEC', 300, { min: 30, max: 1_800 }),
       passwordHistory: r.integer('PASSWORD_HISTORY', 5, { min: 0, max: 24 }),
       passwordBreachCheck: r.boolean('PASSWORD_BREACH_CHECK', false),
-      passwordBreachUrl: Config.#origin(r.optional('PASSWORD_BREACH_URL') || 'https://api.pwnedpasswords.com', 'PASSWORD_BREACH_URL'),
+      passwordBreachUrl: Config.#origin(r.url('PASSWORD_BREACH_URL') || 'https://api.pwnedpasswords.com', 'PASSWORD_BREACH_URL'),
       passwordBreachTimeoutMs: r.integer('PASSWORD_BREACH_TIMEOUT_MS', 2_000, { min: 200, max: 10_000 }),
     });
   }
@@ -155,7 +156,8 @@ export class Config {
 
   /** Roles a key may hold. Missing role defaults to `readwrite` — every key issued before Stage 4
    * (plain `id:secret`) keeps working exactly as before. */
-  static ROLES = ['read', 'write', 'readwrite'];
+  /** The platform's one role scheme; `admin` is accepted and may do everything `readwrite` may. */
+  static ROLES = [...CoreApiKeyAuth.ROLES];
 
   /**
    * Parse `id:secret[:role[:proxy]]`. `proxy` is the only valid flag today (a 4th field is a

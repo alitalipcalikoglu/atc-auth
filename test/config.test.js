@@ -30,3 +30,13 @@ test('Config: WEBHOOK_OUT_URL and WEBHOOK_OUT_API_KEY come together', () => {
   assert.equal(testConfig({ WEBHOOK_OUT_URL: 'http://h:3009/', WEBHOOK_OUT_API_KEY: 'k' }).webhookOut?.url, 'http://h:3009');
   assert.throws(() => testConfig({ WEBHOOK_OUT_URL: 'http://h' }), ConfigError);
 });
+
+test('contract: outbound URLs must be https unless ALLOW_INSECURE_URLS=true; PORT 0 only for tests', () => {
+  const base = { ...fullEnv(), ALLOW_INSECURE_URLS: '' };
+  assert.throws(() => Config.fromEnv({ ...base, NOTIFY_URL: 'http://notify.internal:3001' }), (e) => e instanceof ConfigError && /ALLOW_INSECURE_URLS/.test(e.message));
+  assert.equal(Config.fromEnv({ ...base, NOTIFY_URL: 'https://notify.internal:3001/' }).notifyUrl, 'https://notify.internal:3001');
+  assert.throws(() => Config.fromEnv({ ...base, NOTIFY_URL: 'https://notify.internal', PASSWORD_BREACH_URL: 'http://hibp.local' }), /ALLOW_INSECURE_URLS/);
+  assert.throws(() => Config.fromEnv({ ...fullEnv(), PORT: '0' }), /ALLOW_EPHEMERAL_PORT/);
+  assert.equal(Config.fromEnv({ ...fullEnv(), PORT: '0', ALLOW_EPHEMERAL_PORT: 'true' }).port, 0);
+  assert.throws(() => Config.fromEnv({ ...fullEnv(), AUTH_API_KEYS: `x:${'a'.repeat(64)}:owner` }), /must be one of/);
+});

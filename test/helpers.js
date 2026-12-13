@@ -28,6 +28,7 @@ export function fullEnv() {
     JWT_ISSUER: 'https://auth.test.local',
     JWT_AUDIENCE: 'test-app',
     NOTIFY_URL: 'http://127.0.0.1:1/',
+    ALLOW_INSECURE_URLS: 'true', // the test notify stub is plain http on loopback
     NOTIFY_API_KEY: 'n'.repeat(40),
     APP_NAME: 'Shop',
     VERIFY_URL_TEMPLATE: 'https://shop.test.local/verify?token={token}',

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { after, before, test } from 'node:test';
 import { AuthApi } from '../src/http/auth-api.js';
-import { API_KEY, ctx, GOOD_PASSWORD, OTHER_KEY, READ_KEY, silentLog, testAuthService } from './helpers.js';
+import { Config } from '../src/config.js';
+import { API_KEY, ctx, GOOD_PASSWORD, OTHER_KEY, READ_KEY, fullEnv, silentLog, testAuthService } from './helpers.js';
 
 /** @type {Awaited<ReturnType<typeof testAuthService>>} */
 let t;
@@ -289,4 +290,13 @@ test('rate limit: requests with a wrong key count too (bucketed by address) and 
   assert.deepEqual(codes, [401, 401, 401, 429]);
   assert.equal((await smallApp.inject({ method: 'GET', url: '/v1/users', headers: auth, remoteAddress: '203.0.113.78' })).statusCode, 200, 'a valid key from elsewhere has its own bucket');
   await smallApp.close();
+});
+
+test('contract: a key without the role gets 403 before the body is validated; admin is a role; unknown routes are NOT_FOUND', async () => {
+  const readAuth = { authorization: `Bearer ${READ_KEY}` };
+  const res = await app.inject({ method: 'POST', url: '/v1/users', payload: { nonsense: true }, headers: readAuth });
+  assert.deepEqual([res.statusCode, res.json().error.code], [403, 'FORBIDDEN'], 'permission before validation');
+  assert.equal((await app.inject({ url: '/v1/nope', headers: readAuth })).json().error.code, 'NOT_FOUND');
+  const admin = Config.fromEnv({ ...fullEnv(), AUTH_API_KEYS: `ops:${'a'.repeat(64)}:admin` });
+  assert.deepEqual(admin.apiKeys.map((/** @type {{ role?: string }} */ k) => k.role), ['admin']);
 });

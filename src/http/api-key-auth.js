@@ -44,15 +44,15 @@ export class ApiKeyAuth {
   }
 
   /**
-   * Route-level role guard as a Fastify `preHandler`. `write`/`readwrite` satisfy `need: 'write'`;
-   * `read`/`readwrite` satisfy `need: 'read'`.
+   * Route-level role guard, registered as `preValidation` so a key without the role gets 403 before
+   * the body is validated. The platform lattice (core `ApiKeyAuth.GRANTS`): `write`/`readwrite`/`admin`
+   * satisfy `need: 'write'`; `read`/`readwrite`/`admin` satisfy `need: 'read'`.
    * @param {'read'|'write'} need
    */
   static require(need) {
     return CoreApiKeyAuth.require(need, {
       roleOf: (request) => /** @type {any} */ (request).apiKeyRole,
       makeError: () => new AuthError('FORBIDDEN', `this API key does not have "${need}" access`),
-      grants: { read: ['read', 'readwrite'], write: ['write', 'readwrite'] },
     });
   }
 

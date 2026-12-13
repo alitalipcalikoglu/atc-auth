@@ -31,9 +31,9 @@ SQLite (`DB_PATH`): `users` (email `UNIQUE`), `sessions` (refresh-token hash `UN
 security log, append-only within this service; not the same table as the central `atc-audit` service),
 `outbox` (Stage 4: `id`/`at`/`payload`/`sent_at` — every row `EventStore.record()` writes into
 `events` gets a matching row here, in the same transaction; a background loop drains it to the audit
-service, see "Audit events" in README.md). Standard migration mechanism (`user_version`, WAL); v2
-(the `outbox` table) is this service's first real schema migration since the Stage 3 mechanism was
-built, applied automatically on first start against a v1 database.
+service, see "Audit events" in README.md). Standard migration mechanism (`user_version`, WAL); 4 migrations
+(v1 base schema, v2 the `outbox` table, v3 email change, per-address lockouts and sign-in devices, v4 MFA and password history), applied in order on start; a
+database with data is snapshotted (`<path>.pre-v<n>-<timestamp>`) before the first pending one.
 
 ## Health endpoint
 
@@ -42,7 +42,7 @@ built, applied automatically on first start against a v1 database.
 ## Readiness endpoint
 
 `GET /ready`: `db.ping()` **and** a live call to notify's `GET /health` (5 s timeout). Cached 30 s.
-`503` when either fails. Read-only.
+`503` with the generic body `{ "status": "unavailable", "error": "a dependency is not ready" }` when either fails; the cause goes to the log only, since the route needs no credentials. Read-only.
 
 ## Graceful shutdown
 
@@ -141,7 +141,7 @@ single-use, issuing a new one invalidates earlier ones of the same purpose. Acco
 the key's own RFC 7638 thumbprint; `JWT_PREVIOUS_PUBLIC_KEY_PATH` lets a rotated signing key's
 tokens keep verifying during the overlap window while new tokens are signed with the current key.
 API keys (`id:secret[:role[:proxy]]`) compared in constant time. Stage 4 narrowed two things that
-were previously unconditional for any valid key: a `role` (`read`/`write`/`readwrite`, default
+were previously unconditional for any valid key: a `role` (`read`/`write`/`readwrite`/`admin`, default
 `readwrite`) gates only `POST /v1/users`, `PATCH /v1/users/:id` and `DELETE /v1/users/:id` — every
 other route needs no particular role, since it proxies an end user's own action rather than being
 back-office administration; and `X-Client-IP` is now trusted only from a key carrying the `proxy`
