@@ -54,6 +54,9 @@ export class GuardStore {
   /** @param {string} userId @param {string} ip */
   clear(userId, ip) { this.stmt.clear.run(userId, ip); }
 
+  /** Forget a user's failure counters and address locks only (an administrative unlock); known devices stay. @param {string} userId */
+  clearUser(userId) { this.stmt.purgeUser.run(userId); }
+
   /** Forget a user's counters and devices. @param {string} userId */
   purgeUser(userId) { this.stmt.purgeUser.run(userId); this.stmt.purgeDevices.run(userId); }
 

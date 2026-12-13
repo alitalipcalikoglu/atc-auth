@@ -39,7 +39,7 @@ export class Mailer {
   /**
    * A plain security notice (new sign-in device, address changed).
    * @abstract
-   * @param {{ to: string, name: string|null, kind: 'new_device'|'email_changed'|'mfa_enabled'|'mfa_disabled'|'mfa_reset', details: Record<string, string> }} m
+   * @param {{ to: string, name: string|null, kind: import('./mailer.js').NoticeKind, details: Record<string, string> }} m
    * @returns {Promise<void>}
    */
   async sendNotice(m) {
@@ -50,6 +50,11 @@ export class Mailer {
   /** Readiness probe; throws when the backend is unreachable. */
   async verify() {}
 }
+
+/**
+ * Security notices a user may receive.
+ * @typedef {'new_device'|'email_changed'|'mfa_enabled'|'mfa_disabled'|'mfa_reset'|'passkey_added'|'passkey_removed'|'password_change_required'} NoticeKind
+ */
 
 export class MailerError extends Error {
   /**
@@ -116,7 +121,7 @@ export class NotifyMailer extends Mailer {
     });
   }
 
-  /** @param {{ to: string, name: string|null, kind: 'new_device'|'email_changed'|'mfa_enabled'|'mfa_disabled'|'mfa_reset', details: Record<string, string> }} m */
+  /** @param {{ to: string, name: string|null, kind: import('./mailer.js').NoticeKind, details: Record<string, string> }} m */
   async sendNotice(m) {
     const tr = this.locale === 'tr';
     const d = m.details;
@@ -143,6 +148,18 @@ export class NotifyMailer extends Mailer {
       mfa_reset: {
         subject: tr ? `${this.appName}: iki adımlı doğrulama sıfırlandı` : `${this.appName}: two-step verification reset`, title: tr ? 'İki adımlı doğrulama sıfırlandı' : 'Two-step verification was reset',
         paragraphs: [tr ? 'Bir yönetici hesabınızdaki iki adımlı doğrulamayı kaldırdı. Giriş yaptıktan sonra yeniden açabilirsiniz.' : 'An administrator removed two-step verification from your account. You can turn it on again after signing in.', notYou],
+      },
+      passkey_added: {
+        subject: tr ? `${this.appName}: yeni geçiş anahtarı` : `${this.appName}: new passkey`, title: tr ? 'Yeni geçiş anahtarı eklendi' : 'A passkey was added',
+        paragraphs: [tr ? 'Hesabınıza yeni bir geçiş anahtarı (passkey) eklendi.' : 'A new passkey was added to your account.', ...(d.name ? [`${tr ? 'Ad' : 'Name'}: ${d.name}`] : []), ...ip, notYou],
+      },
+      passkey_removed: {
+        subject: tr ? `${this.appName}: geçiş anahtarı kaldırıldı` : `${this.appName}: passkey removed`, title: tr ? 'Geçiş anahtarı kaldırıldı' : 'A passkey was removed',
+        paragraphs: [tr ? 'Hesabınızdan bir geçiş anahtarı (passkey) kaldırıldı.' : 'A passkey was removed from your account.', ...(d.name ? [`${tr ? 'Ad' : 'Name'}: ${d.name}`] : []), ...ip, notYou],
+      },
+      password_change_required: {
+        subject: tr ? `${this.appName}: parolanızı değiştirmeniz gerekiyor` : `${this.appName}: you must change your password`, title: tr ? 'Parola değişikliği gerekiyor' : 'Password change required',
+        paragraphs: [tr ? 'Bir yönetici hesabınız için yeni bir parola belirlemenizi istedi. Açık oturumlarınız kapatıldı; bir sonraki girişte parolanızı değiştirmeniz istenecek.' : 'An administrator asked you to set a new password. Your open sessions were signed out; the next sign-in will ask you to change your password first.', notYou],
       },
     };
     const t = texts[m.kind];

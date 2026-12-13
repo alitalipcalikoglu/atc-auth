@@ -6,7 +6,10 @@
  */
 export class AuditEvents {
   /** Event types recorded as failures. */
-  static FAILURES = new Set(['login.failed', 'password.change_failed', 'session.reuse_detected', 'account.locked', 'email.change_failed']);
+  static FAILURES = new Set(['login.failed', 'login.mfa_failed', 'password.change_failed', 'session.reuse_detected', 'account.locked', 'email.change_failed', 'passkey.failed', 'passkey.counter_regressed']);
+
+  /** Event types whose audit action is not simply `atc-auth.<type>`. */
+  static ACTIONS = new Map([['user.unlocked', 'atc-auth.user.unlock']]);
 
   /**
    * @param {{ userId: string|null, type: string, ip: string|null, meta: object|null }} e
@@ -15,7 +18,7 @@ export class AuditEvents {
    */
   static fromSecurityEvent(e, at) {
     return {
-      action: `atc-auth.${e.type}`,
+      action: AuditEvents.ACTIONS.get(e.type) ?? `atc-auth.${e.type}`,
       outcome: AuditEvents.FAILURES.has(e.type) ? 'failure' : 'success',
       actor: e.userId ? { type: 'user', id: e.userId } : undefined,
       target: e.userId ? { type: 'user', id: e.userId } : undefined,

@@ -1,14 +1,18 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { Ids } from '@atc-web/atc-service-core/ids';
 
 /** @typedef {import('../db.js').Database} Database */
+/** @typedef {import('../types.js').DeviceRow} DeviceRow */
 
 /**
  * Persistence for end-user MFA: the sealed TOTP secret, hashed one-time recovery codes, sign-in
- * challenges (the step between a correct password and the code), and the password history.
- * Recovery codes and challenge tokens are random, so a plain SHA-256 is enough to store them.
+ * challenges (the step between a correct password and the code), remembered devices that may skip
+ * the code, and the password history. Recovery codes, challenge and device tokens are random, so
+ * a plain SHA-256 is enough to store them.
  */
 export class MfaStore {
   static CHALLENGE_MAX_ATTEMPTS = 5;
+  static DEVICE_COLUMNS = 'id, user_id, token_hash, ip, user_agent, created_at, last_used_at, expires_at';
 
   /** @param {Database} db */
   constructor(db) {
@@ -33,6 +37,14 @@ export class MfaStore {
       historyRecent: db.prepare('SELECT hash FROM password_history WHERE user_id = ? ORDER BY at DESC, rowid DESC LIMIT ?'),
       historyTrim: db.prepare('DELETE FROM password_history WHERE user_id = ? AND rowid NOT IN (SELECT rowid FROM password_history WHERE user_id = ? ORDER BY at DESC, rowid DESC LIMIT ?)'),
       historyClear: db.prepare('DELETE FROM password_history WHERE user_id = ?'),
+      deviceInsert: db.prepare(`INSERT INTO mfa_devices (id, user_id, token_hash, ip, user_agent, created_at, last_used_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`),
+      deviceByHash: db.prepare(`SELECT ${MfaStore.DEVICE_COLUMNS} FROM mfa_devices WHERE token_hash = ?`),
+      deviceById: db.prepare(`SELECT ${MfaStore.DEVICE_COLUMNS} FROM mfa_devices WHERE id = ?`),
+      deviceTouch: db.prepare('UPDATE mfa_devices SET last_used_at = ?, ip = COALESCE(?, ip) WHERE id = ?'),
+      devicesForUser: db.prepare(`SELECT ${MfaStore.DEVICE_COLUMNS} FROM mfa_devices WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC`),
+      deviceDelete: db.prepare('DELETE FROM mfa_devices WHERE id = ? AND user_id = ?'),
+      devicesClear: db.prepare('DELETE FROM mfa_devices WHERE user_id = ?'),
+      devicesPurge: db.prepare('DELETE FROM mfa_devices WHERE expires_at < ?'),
     };
   }
 
@@ -116,6 +128,38 @@ export class MfaStore {
     this.stmt.historyTrim.run(userId, userId, keep);
   }
 
+  // ---------------------------------------------------------------- remembered devices
+
+  /**
+   * Remember the current browser: the plain token goes to the client once, the hash stays here.
+   * @param {{ userId: string, ttlMs: number, ip: string|null, userAgent: string|null }} input @param {number} now
+   * @returns {{ device: DeviceRow, token: string }}
+   */
+  rememberDevice({ userId, ttlMs, ip, userAgent }, now) {
+    const token = randomBytes(32).toString('base64url');
+    const id = Ids.create('dev');
+    this.stmt.deviceInsert.run(id, userId, MfaStore.hash(token), ip, userAgent, now, now, now + ttlMs);
+    return { device: /** @type {DeviceRow} */ (this.stmt.deviceById.get(id)), token };
+  }
+
+  /** The device behind a presented token, if it is still valid. @param {string} token @param {number} now @returns {DeviceRow|undefined} */
+  deviceByToken(token, now) {
+    if (typeof token !== 'string' || token.length < 16 || token.length > 128) return undefined;
+    const row = /** @type {DeviceRow|undefined} */ (this.stmt.deviceByHash.get(MfaStore.hash(token)));
+    return row && row.expires_at > now ? row : undefined;
+  }
+
+  /** @param {string} id @param {string|null} ip @param {number} now */
+  touchDevice(id, ip, now) { this.stmt.deviceTouch.run(now, ip, id); }
+  /** @param {string} userId @param {number} now @returns {DeviceRow[]} */
+  devicesForUser(userId, now) { return /** @type {DeviceRow[]} */ (this.stmt.devicesForUser.all(userId, now)); }
+  /** @param {string} userId @param {string} id @returns {boolean} */
+  forgetDevice(userId, id) { return Number(this.stmt.deviceDelete.run(id, userId).changes) === 1; }
+  /** @param {string} userId @returns {number} */
+  forgetAllDevices(userId) { return Number(this.stmt.devicesClear.run(userId).changes); }
+  /** @param {number} now */
+  purgeDevices(now) { return Number(this.stmt.devicesPurge.run(now).changes); }
+
   /** Everything MFA and history for one user (anonymisation). @param {string} userId */
-  purgeUser(userId) { this.remove(userId); this.stmt.historyClear.run(userId); }
+  purgeUser(userId) { this.remove(userId); this.stmt.historyClear.run(userId); this.stmt.devicesClear.run(userId); }
 }

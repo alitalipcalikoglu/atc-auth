@@ -9,6 +9,7 @@ import { Database } from './db.js';
 import { AuthService } from './domain/auth-service.js';
 import { BreachCheck } from './domain/breach-check.js';
 import { MfaStore } from './store/mfa-store.js';
+import { PasskeyStore } from './store/passkey-store.js';
 import { SecretBox } from '@atc-web/atc-service-core/secrets';
 import { NotifyMailer } from './domain/mailer.js';
 import { PasswordPolicy } from './domain/password-policy.js';
@@ -81,9 +82,10 @@ export class Application {
     const { config } = this;
     await this.jwt.init();
     const mfa = new MfaStore(this.db);
+    const passkeys = new PasskeyStore(this.db);
     const service = new AuthService({
       db: this.db, users: this.users, sessions: this.sessions, tokens: this.tokens, events: this.events, guard: this.guard, publisher: this.publisher,
-      mfa, mfaBox: config.mfaSecretsKey ? new SecretBox(config.mfaSecretsKey) : null,
+      mfa, passkeys, mfaBox: config.mfaSecretsKey ? new SecretBox(config.mfaSecretsKey) : null,
       breach: config.passwordBreachCheck ? new BreachCheck({ url: config.passwordBreachUrl, timeoutMs: config.passwordBreachTimeoutMs, log: { warn: (o, m) => this.app?.log.warn(o, m) } }) : null,
       hasher: new PasswordHasher({ logN: config.scryptLogN }),
       policy: new PasswordPolicy({ minLength: config.passwordMinLength }),
@@ -105,6 +107,13 @@ export class Application {
         passwordHistory: config.passwordHistory,
         mfaChallengeTtlMs: config.mfaChallengeTtlSec * 1000,
         mfaIssuer: config.appName,
+        mfaRememberMs: config.mfaRememberDays * 86_400_000,
+        sessionSliding: config.sessionSliding,
+        sessionMaxLifetimeMs: config.sessionMaxLifetimeMs,
+        rpId: config.rpId,
+        rpOrigins: config.rpOrigins,
+        passkeyPasswordless: config.passkeyPasswordless,
+        passkeyChallengeTtlMs: config.passkeyChallengeTtlSec * 1000,
       },
     });
     const { audit, events } = this;
@@ -112,7 +121,7 @@ export class Application {
     const app = await api.build();
     this.app = app;
     service.log = app.log.child({ component: 'atc-auth' });
-    this.maintenance = new Maintenance({ sessions: this.sessions, tokens: this.tokens, events: this.events, guard: this.guard, mfa, log: app.log.child({ component: 'maintenance' }), options: { eventRetentionDays: config.eventRetentionDays } });
+    this.maintenance = new Maintenance({ sessions: this.sessions, tokens: this.tokens, events: this.events, guard: this.guard, mfa, passkeys, log: app.log.child({ component: 'maintenance' }), options: { eventRetentionDays: config.eventRetentionDays } });
     // Order and budget: core README "Shutdown order"; forceExitMs is derived in Config, kill_timeout in ecosystem.config.cjs exceeds it.
     const { shutdown } = Lifecycle.install({
       forceExitMs: config.forceExitMs,

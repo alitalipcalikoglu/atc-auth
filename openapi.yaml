@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: atc-auth
-  version: "1.1.0"
+  version: "1.2.0"
   description: >-
     User accounts, sessions and JWT-based authentication for the atc-web platform. Callers are
     trusted application backends holding an API key (never an end user's browser directly); they
@@ -22,7 +22,9 @@ tags:
   - name: Email verification
   - name: Password
   - name: MFA
-    description: The end user's own TOTP second factor and recovery codes.
+    description: The end user's own TOTP second factor, recovery codes and remembered devices.
+  - name: Passkeys
+    description: WebAuthn credentials — registration for the signed-in user, passkey sign-in, administration.
   - name: JWKS
   - name: Operational
 
@@ -178,7 +180,9 @@ paths:
         Any valid API key may call this — there is no role gate on reads (confirmed: a
         `read`-only key can enumerate every user, including by exact-email lookup). Pass `email`
         for an exact-match lookup (returns 0 or 1 items, `nextCursor` always `null`); otherwise
-        paginates by keyset cursor, newest first.
+        paginates by keyset cursor, newest first. `q` searches name and e-mail (case-insensitive
+        prefix or substring, at least three characters, through a trigram index) with the same
+        cursor paging.
       tags: [Users]
       x-stack-visibility: authenticated
       parameters:
@@ -186,6 +190,10 @@ paths:
           in: query
           schema: { $ref: "#/components/schemas/Email" }
           description: Exact-match lookup; mutually exclusive in effect with pagination.
+        - name: q
+          in: query
+          schema: { type: string, minLength: 3, maxLength: 120 }
+          description: Name or e-mail search (prefix or substring, case-insensitive). Ignored when `email` is given.
         - name: limit
           in: query
           schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|100)$" }
@@ -235,10 +243,14 @@ paths:
 
     patch:
       operationId: atc-auth.users.patch
-      summary: Update a user's name, email address or status
+      summary: Update a user's name, email address, status, or force a password change
       description: >-
         Requires an API key with the `write` role. Setting `status: "disabled"` revokes every
-        active session for the user as part of the same transaction.
+        active session for the user as part of the same transaction. `mustChangePassword: true`
+        and `password` (a temporary password set by the administrator, which forces a change on
+        its own) need the `admin` role: both sign the user out everywhere and mail the user; the
+        next sign-in answers `403 PASSWORD_CHANGE_REQUIRED` with a change token once every factor
+        has passed. `mustChangePassword: false` waives a pending requirement.
       tags: [Users]
       x-stack-visibility: authenticated
       requestBody:
@@ -270,6 +282,140 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/UserNotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/users/{id}/unlock:
+    parameters:
+      - $ref: "#/components/parameters/UserId"
+    post:
+      operationId: atc-auth.users.unlock
+      summary: Clear an account's sign-in lockout
+      description: >-
+        Requires an API key with the `admin` role. Resets the account-wide failure counter and lock
+        and every per-address lock, so the owner can try again now instead of waiting out
+        `LOGIN_LOCKOUT_MIN`. Recorded as `user.unlocked` (audit action `atc-auth.user.unlock`).
+        Idempotent: unlocking an account that is not locked succeeds.
+      tags: [Users]
+      x-stack-visibility: authenticated
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+      responses:
+        "200":
+          description: Unlocked.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UserResponse" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/UserNotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/users/{id}/devices:
+    parameters:
+      - $ref: "#/components/parameters/UserId"
+    get:
+      operationId: atc-auth.devices.list
+      summary: List a user's remembered devices
+      description: Browsers that may skip the second factor (`rememberDevice` at sign-in), unexpired, newest first.
+      tags: [MFA]
+      x-stack-visibility: authenticated
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DeviceListResponse" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/UserNotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    delete:
+      operationId: atc-auth.devices.forgetAll
+      summary: Forget every remembered device of a user
+      description: Every browser asks for the second factor again. Requires an API key with the `write` role.
+      tags: [MFA]
+      x-stack-visibility: authenticated
+      responses:
+        "200":
+          description: OK — devices forgotten (expired rows not yet purged count too).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ForgottenResponse" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/UserNotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/users/{id}/devices/{did}:
+    parameters:
+      - $ref: "#/components/parameters/UserId"
+      - name: did
+        in: path
+        required: true
+        schema: { type: string, pattern: "^dev_[0-9a-z]{6,12}[0-9a-f]{16}$" }
+        description: Remembered-device id.
+    delete:
+      operationId: atc-auth.devices.forgetOne
+      summary: Forget one remembered device
+      description: Requires an API key with the `write` role.
+      tags: [MFA]
+      x-stack-visibility: authenticated
+      responses:
+        "204": { description: Device forgotten. }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: USER_NOT_FOUND or DEVICE_NOT_FOUND.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/users/{id}/passkeys:
+    parameters:
+      - $ref: "#/components/parameters/UserId"
+    get:
+      operationId: atc-auth.passkeys.list
+      summary: List a user's passkeys
+      description: Registered WebAuthn credentials, newest first. Public keys are not returned.
+      tags: [Passkeys]
+      x-stack-visibility: authenticated
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PasskeyListResponse" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/UserNotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/users/{id}/passkeys/{pkid}:
+    parameters:
+      - $ref: "#/components/parameters/UserId"
+      - name: pkid
+        in: path
+        required: true
+        schema: { type: string, pattern: "^pk_[0-9a-z]{6,12}[0-9a-f]{16}$" }
+        description: Passkey id.
+    delete:
+      operationId: atc-auth.passkeys.remove
+      summary: Remove a passkey
+      description: >-
+        The user's own request through your backend, or administration (lost device). The user is
+        mailed. Requires an API key with the `write` role.
+      tags: [Passkeys]
+      x-stack-visibility: authenticated
+      responses:
+        "204": { description: Passkey removed. }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: USER_NOT_FOUND or PASSKEY_NOT_FOUND.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
   /v1/users/{id}/sessions:
@@ -402,15 +548,18 @@ paths:
             is wrong, and the password hasher runs a dummy hash for an unknown email so response
             time does not reveal which). MFA_REQUIRED when the password is right and the user has
             MFA on: `details.mfaToken` (valid `MFA_CHALLENGE_TTL_SEC`, five tries) goes to
-            `POST /v1/auth/login/mfa` with a code.
+            `POST /v1/auth/login/mfa` with a code or to `POST /v1/auth/login/passkey/options`. A
+            valid `deviceToken` from an earlier `rememberDevice` skips this step.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorEnvelope" }
               example: { error: { code: MFA_REQUIRED, message: "enter the code from your authenticator app or a recovery code", details: { mfaToken: "q3V…", mfaTokenExpiresAt: "2026-10-16T10:05:00.000Z" } } }
         "403":
           description: >-
-            ACCOUNT_DISABLED, or EMAIL_NOT_VERIFIED (only when `LOGIN_REQUIRES_VERIFIED_EMAIL=true`,
-            default `false`).
+            ACCOUNT_DISABLED, EMAIL_NOT_VERIFIED (only when `LOGIN_REQUIRES_VERIFIED_EMAIL=true`,
+            default `false`), or PASSWORD_CHANGE_REQUIRED: the password (and MFA, if on) passed but
+            an administrator requires a new password first; `details.changeToken` (ten minutes,
+            single use) goes to `POST /v1/auth/password/change` with `newPassword`, then sign in again.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorEnvelope" }
@@ -645,8 +794,8 @@ paths:
         "401":
           description: >-
             UNAUTHORIZED (missing/invalid API key), INVALID_TOKEN (`X-Access-Token` missing,
-            malformed, expired, or its session/account no longer active), or INVALID_CREDENTIALS
-            (`currentPassword` is wrong).
+            malformed, expired, or its session/account no longer active; or `changeToken` unknown,
+            used or expired), or INVALID_CREDENTIALS (`currentPassword` is wrong).
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorEnvelope" }
@@ -742,7 +891,9 @@ paths:
       description: >-
         Second step after `MFA_REQUIRED`. A six-digit code from the authenticator app (each code once) or one
         unused recovery code (`XXXXX-XXXXX`, case and dash ignored). Wrong codes count toward the same lockout
-        as wrong passwords; the challenge is spent after five wrong codes or at its expiry.
+        as wrong passwords; the challenge is spent after five wrong codes or at its expiry. With
+        `rememberDevice: true` (and `MFA_REMEMBER_DAYS` > 0) the answer carries `deviceToken`: store it
+        on this browser and send it with the next `POST /v1/auth/login` to skip the code.
       tags: [Authentication]
       x-stack-visibility: authenticated
       requestBody:
@@ -758,9 +909,146 @@ paths:
               schema: { $ref: "#/components/schemas/LoginResponse" }
         "400": { $ref: "#/components/responses/ValidationFailed" }
         "401": { description: "INVALID_TOKEN (challenge unknown, used, expired or spent) or INVALID_MFA_CODE.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
-        "403": { description: ACCOUNT_DISABLED., content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "403": { description: ACCOUNT_DISABLED or PASSWORD_CHANGE_REQUIRED., content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "423": { description: ACCOUNT_LOCKED., content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v1/auth/login/passkey/options:
+    post:
+      operationId: atc-auth.login.passkeyOptions
+      summary: Challenge for a passkey sign-in
+      description: >-
+        With `mfaToken` (from `MFA_REQUIRED`) the passkey is the second factor and the user's own
+        credentials are listed in `allowCredentials`. Without it the browser must offer a
+        discoverable credential and `PASSKEY_PASSWORDLESS` must be on (`403 PASSKEY_NOT_ALLOWED`
+        otherwise); user verification is then required. Feed `options` to
+        `PublicKeyCredential.parseRequestOptionsFromJSON` / `navigator.credentials.get`. The
+        challenge lives `PASSKEY_CHALLENGE_TTL_SEC` and is spent by the first response that names
+        it, right or wrong.
+      tags: [Passkeys]
+      x-stack-visibility: authenticated
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PasskeySigninOptionsRequest" }
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PasskeyRequestOptionsResponse" }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "401": { description: "UNAUTHORIZED or INVALID_TOKEN (the MFA challenge is gone).", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "403": { description: PASSKEY_NOT_ALLOWED., content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "404": { description: PASSKEY_NOT_FOUND — this account has no passkey; use a code., content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { description: PASSKEY_UNAVAILABLE (no RP_ID/RP_ORIGINS)., content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+
+  /v1/auth/login/passkey:
+    post:
+      operationId: atc-auth.login.passkey
+      summary: Sign in with a passkey assertion
+      description: >-
+        The browser's `PublicKeyCredential.toJSON()` from `navigator.credentials.get`. The
+        signature is verified (ES256 or RS256) over the authenticator data and the client data
+        hash; origin, relying-party id, user presence and (passwordless) user verification are
+        checked. A signature counter that did not increase is refused and recorded as
+        `passkey.counter_regressed`. With `mfaToken` this completes the two-step sign-in and
+        `rememberDevice` works as with a code; without it (passwordless) the credential must be
+        discoverable and `PASSKEY_PASSWORDLESS` on.
+      tags: [Passkeys]
+      x-stack-visibility: authenticated
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LoginPasskeyRequest" }
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LoginResponse" }
+        "400":
+          description: VALIDATION_FAILED, INVALID_ARGUMENT (a field is not base64url) or PASSKEY_INVALID with `details.reason` (`challenge`, `origin`, `rp_id`, `signature`, `user_verification`, `counter`, `unknown_credential`, `user_mismatch`, `user_handle`, `challenge_kind`, …).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+              example: { error: { code: PASSKEY_INVALID, message: "assertion signature does not verify", details: { reason: signature } } }
+        "401": { description: "UNAUTHORIZED or INVALID_TOKEN (the MFA challenge is gone).", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "403": { description: ACCOUNT_DISABLED, PASSKEY_NOT_ALLOWED or PASSWORD_CHANGE_REQUIRED., content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "423": { description: ACCOUNT_LOCKED., content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { description: PASSKEY_UNAVAILABLE., content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+
+  /v1/auth/passkeys/options:
+    post:
+      operationId: atc-auth.passkeys.options
+      summary: Start registering a passkey for the signed-in user
+      description: >-
+        Needs the end user's access token in `X-Access-Token` and the current password in the body
+        (a stolen token alone must not be able to bind another authenticator; a wrong password is
+        `401 INVALID_CREDENTIALS` and counts toward the sign-in lockout). Answers
+        `PublicKeyCredentialCreationOptions` with every binary field base64url, ready for
+        `PublicKeyCredential.parseCreationOptionsFromJSON` / `navigator.credentials.create`:
+        ES256 and RS256, attestation `none`, resident key preferred, the user's existing passkeys
+        in `excludeCredentials`. `503 PASSKEY_UNAVAILABLE` without `RP_ID`/`RP_ORIGINS`.
+      tags: [Passkeys]
+      x-stack-visibility: authenticated
+      parameters:
+        - $ref: "#/components/parameters/XAccessToken"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MfaPasswordRequest" }
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PasskeyCreationOptionsResponse" }
+        "401": { $ref: "#/components/responses/InvalidToken" }
+        "423": { description: ACCOUNT_LOCKED., content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { description: PASSKEY_UNAVAILABLE., content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+
+  /v1/auth/passkeys:
+    post:
+      operationId: atc-auth.passkeys.register
+      summary: Finish registering a passkey
+      description: >-
+        The browser's `PublicKeyCredential.toJSON()` from `navigator.credentials.create`, plus an
+        optional `name` shown in lists. The attestation object is CBOR-decoded and checked:
+        challenge (one use, this user), origin in `RP_ORIGINS`, `rpIdHash` of `RP_ID`, user
+        presence, the credential's COSE key (ES256 on P-256 or RS256). Formats `none` and `packed`
+        (self attestation, or a statement signed by the certificate it carries) are accepted;
+        others are `400 PASSKEY_INVALID`. The user is mailed.
+      tags: [Passkeys]
+      x-stack-visibility: authenticated
+      parameters:
+        - $ref: "#/components/parameters/XAccessToken"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PasskeyRegisterRequest" }
+      responses:
+        "201":
+          description: Passkey stored.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PasskeyResponse" }
+        "400":
+          description: VALIDATION_FAILED, INVALID_ARGUMENT (a field is not base64url) or PASSKEY_INVALID with `details.reason` (`challenge`, `origin`, `rp_id`, `attestation`, `cose`, `cbor`, `credential_id`, …).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+        "401": { $ref: "#/components/responses/InvalidToken" }
+        "409": { description: PASSKEY_EXISTS — this authenticator is already registered., content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { description: PASSKEY_UNAVAILABLE., content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
 
   /v1/auth/mfa/setup:
     post:
@@ -886,11 +1174,13 @@ components:
       scheme: bearer
       description: >-
         `Authorization: Bearer <API key>`. Keys are `id:secret[:role[:proxy]]`; `role` is
-        `read`/`write`/`readwrite` (missing role defaults to `readwrite`). Only
-        `POST /v1/users`, `PATCH /v1/users/{id}`, `POST /v1/users/{id}/anonymize` and `DELETE /v1/users/{id}` require the `write`
-        role (or `readwrite`) — every other `/v1/*` route and `/metrics` accept any valid key
-        regardless of role; this sub-scoping is noted per-operation since a single Bearer scheme
-        cannot express it structurally.
+        `read`/`write`/`readwrite`/`admin` (missing role defaults to `readwrite`). Back-office
+        mutations (`POST /v1/users`, `PATCH /v1/users/{id}`, `POST /v1/users/{id}/anonymize`,
+        `DELETE /v1/users/{id}`, session/device/passkey revocation, MFA reset) require the `write`
+        role (or `readwrite`/`admin`); `POST /v1/users/{id}/unlock` and the `mustChangePassword` /
+        `password` fields of the PATCH require `admin`. Every other `/v1/*` route and `/metrics`
+        accept any valid key regardless of role; this sub-scoping is noted per-operation since a
+        single Bearer scheme cannot express it structurally.
 
   parameters:
     IdempotencyKeyHeader:
@@ -926,7 +1216,7 @@ components:
           schema: { $ref: "#/components/schemas/ErrorEnvelope" }
           example: { error: { code: UNAUTHORIZED, message: "missing or invalid API key" } }
     Forbidden:
-      description: FORBIDDEN — the API key lacks the `write` role required for this operation.
+      description: FORBIDDEN — the API key lacks the `write` (or, where stated, `admin`) role required for this operation.
       content:
         application/json:
           schema: { $ref: "#/components/schemas/ErrorEnvelope" }
@@ -1005,7 +1295,7 @@ components:
     User:
       type: object
       additionalProperties: false
-      required: [id, email, name, status, emailVerified, emailVerifiedAt, lockedUntil, passwordChangedAt, mfaEnabled, mfaEnabledAt, createdAt, updatedAt]
+      required: [id, email, name, status, emailVerified, emailVerifiedAt, lockedUntil, mustChangePassword, passwordChangedAt, mfaEnabled, mfaEnabledAt, passkeys, createdAt, updatedAt]
       properties:
         id: { type: string, pattern: "^usr_[0-9a-z]{6,12}[0-9a-f]{16}$" }
         email: { type: string, format: email }
@@ -1017,9 +1307,11 @@ components:
           type: [string, "null"]
           format: date-time
           description: Null once the lockout has expired, even if the row itself has not been cleared.
+        mustChangePassword: { type: boolean, description: "The next sign-in must set a new password first (`403 PASSWORD_CHANGE_REQUIRED`)." }
         passwordChangedAt: { type: string, format: date-time }
         mfaEnabled: { type: boolean }
         mfaEnabledAt: { type: [string, "null"], format: date-time }
+        passkeys: { type: integer, description: Number of registered passkeys. }
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
 
@@ -1034,6 +1326,165 @@ components:
         expiresAt: { type: string, format: date-time }
         ip: { type: [string, "null"] }
         userAgent: { type: [string, "null"] }
+
+    Device:
+      type: object
+      additionalProperties: false
+      required: [id, ip, userAgent, createdAt, lastUsedAt, expiresAt]
+      description: A browser remembered after a second factor; its token is never shown again.
+      properties:
+        id: { type: string, pattern: "^dev_[0-9a-z]{6,12}[0-9a-f]{16}$" }
+        ip: { type: [string, "null"], description: Address of the last sign-in that used it. }
+        userAgent: { type: [string, "null"] }
+        createdAt: { type: string, format: date-time }
+        lastUsedAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+
+    Passkey:
+      type: object
+      additionalProperties: false
+      required: [id, name, credentialId, alg, transports, signCount, backedUp, createdAt, lastUsedAt]
+      properties:
+        id: { type: string, pattern: "^pk_[0-9a-z]{6,12}[0-9a-f]{16}$" }
+        name: { type: [string, "null"], maxLength: 60, description: Label given at registration. }
+        credentialId: { type: string, description: base64url credential id, as the browser reports it. }
+        alg: { type: string, enum: [ES256, RS256] }
+        transports: { type: array, items: { type: string }, description: "As reported by the browser (`internal`, `hybrid`, `usb`, …)." }
+        signCount: { type: integer, description: Last signature counter seen; 0 when the authenticator does not count. }
+        backedUp: { type: boolean, description: The authenticator reports the credential as synced (BS flag). }
+        createdAt: { type: string, format: date-time }
+        lastUsedAt: { type: [string, "null"], format: date-time }
+
+    PasskeyCredential:
+      type: object
+      additionalProperties: false
+      required: [id, response]
+      description: >-
+        `PublicKeyCredential.toJSON()` from the browser: binary fields base64url. Registration
+        needs `response.attestationObject`; sign-in needs `response.authenticatorData` and
+        `response.signature` (and `response.userHandle` for a discoverable credential).
+      properties:
+        id: { type: string, pattern: "^[A-Za-z0-9_-]+$", maxLength: 1400 }
+        rawId: { type: string, pattern: "^[A-Za-z0-9_-]+$", maxLength: 1400 }
+        type: { type: string, const: public-key }
+        authenticatorAttachment: { type: string, maxLength: 32 }
+        clientExtensionResults: { type: object }
+        response:
+          type: object
+          additionalProperties: false
+          required: [clientDataJSON]
+          properties:
+            clientDataJSON: { type: string, pattern: "^[A-Za-z0-9_-]+$", maxLength: 4096 }
+            attestationObject: { type: string, pattern: "^[A-Za-z0-9_-]+$", maxLength: 12000 }
+            authenticatorData: { type: string, pattern: "^[A-Za-z0-9_-]+$", maxLength: 4096 }
+            signature: { type: string, pattern: "^[A-Za-z0-9_-]+$", maxLength: 1024 }
+            userHandle: { type: [string, "null"], maxLength: 128 }
+            transports: { type: array, maxItems: 8, items: { type: string, maxLength: 32 } }
+            publicKey: { type: string, maxLength: 2048, description: Ignored; the key is taken from the attestation object. }
+            publicKeyAlgorithm: { type: integer, description: Ignored. }
+
+    PasskeyRegisterRequest:
+      type: object
+      additionalProperties: false
+      required: [credential]
+      properties:
+        name: { type: [string, "null"], minLength: 1, maxLength: 60 }
+        credential: { $ref: "#/components/schemas/PasskeyCredential" }
+
+    PasskeySigninOptionsRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        mfaToken: { type: string, minLength: 1, maxLength: 128, description: "From `MFA_REQUIRED`; omit for a passwordless sign-in." }
+
+    LoginPasskeyRequest:
+      type: object
+      additionalProperties: false
+      required: [credential]
+      properties:
+        credential: { $ref: "#/components/schemas/PasskeyCredential" }
+        mfaToken: { type: string, minLength: 1, maxLength: 128 }
+        rememberDevice: { type: boolean, description: "Only with `mfaToken`." }
+
+    PasskeyCreationOptionsResponse:
+      type: object
+      additionalProperties: false
+      required: [options]
+      properties:
+        options:
+          type: object
+          description: "`PublicKeyCredentialCreationOptions` in JSON form (binary fields base64url)."
+          additionalProperties: false
+          required: [rp, user, challenge, pubKeyCredParams, timeout, excludeCredentials, authenticatorSelection, attestation]
+          properties:
+            rp: { type: object, additionalProperties: false, required: [id, name], properties: { id: { type: string }, name: { type: string } } }
+            user: { type: object, additionalProperties: false, required: [id, name, displayName], properties: { id: { type: string, description: base64url of the user id. }, name: { type: string }, displayName: { type: string } } }
+            challenge: { type: string, description: 32 random bytes, base64url. }
+            pubKeyCredParams: { type: array, items: { type: object, additionalProperties: false, required: [type, alg], properties: { type: { type: string, const: public-key }, alg: { type: integer, enum: [-7, -257] } } } }
+            timeout: { type: integer, description: Milliseconds; the challenge's life. }
+            excludeCredentials: { type: array, items: { $ref: "#/components/schemas/CredentialDescriptor" } }
+            authenticatorSelection: { type: object, additionalProperties: false, required: [residentKey, userVerification], properties: { residentKey: { type: string, const: preferred }, userVerification: { type: string, const: preferred } } }
+            attestation: { type: string, const: none }
+
+    CredentialDescriptor:
+      type: object
+      additionalProperties: false
+      required: [type, id, transports]
+      properties:
+        type: { type: string, const: public-key }
+        id: { type: string }
+        transports: { type: array, items: { type: string } }
+
+    PasskeyRequestOptionsResponse:
+      type: object
+      additionalProperties: false
+      required: [options]
+      properties:
+        options:
+          type: object
+          description: "`PublicKeyCredentialRequestOptions` in JSON form."
+          additionalProperties: false
+          required: [challenge, rpId, timeout, userVerification, allowCredentials]
+          properties:
+            challenge: { type: string }
+            rpId: { type: string }
+            timeout: { type: integer }
+            userVerification: { type: string, enum: [preferred, required], description: "required for a passwordless sign-in, preferred as a second factor." }
+            allowCredentials: { type: array, items: { $ref: "#/components/schemas/CredentialDescriptor" }, description: "Empty for a passwordless (discoverable) sign-in." }
+
+    PasskeyResponse:
+      type: object
+      additionalProperties: false
+      required: [passkey]
+      properties:
+        passkey: { $ref: "#/components/schemas/Passkey" }
+
+    PasskeyListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Passkey" }
+        nextCursor: { type: "null", description: Always null; a user's passkeys come in one page. }
+
+    DeviceListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Device" }
+        nextCursor: { type: "null", description: Always null; a user's devices come in one page. }
+
+    ForgottenResponse:
+      type: object
+      additionalProperties: false
+      required: [forgotten]
+      properties:
+        forgotten: { type: integer }
 
     Event:
       type: object
@@ -1092,6 +1543,8 @@ components:
         name: { type: [string, "null"], minLength: 1, maxLength: 120 }
         email: { type: string, format: email, maxLength: 254, description: "Sets the address directly: it becomes unverified and a verification mail goes to it (`409 EMAIL_TAKEN`)." }
         status: { type: string, enum: [active, disabled] }
+        mustChangePassword: { type: boolean, description: "`admin` role. `true` signs the user out everywhere and forces a new password at the next sign-in; `false` waives a pending requirement." }
+        password: { type: string, minLength: 1, maxLength: 1024, description: "`admin` role. A temporary password set by the administrator (policy applies); forces a change on its own." }
 
     ChangeEmailRequest:
       type: object
@@ -1109,6 +1562,7 @@ components:
       properties:
         email: { $ref: "#/components/schemas/Email" }
         password: { type: string, minLength: 1, maxLength: 1024 }
+        deviceToken: { type: string, minLength: 16, maxLength: 128, description: "From an earlier `rememberDevice`; a valid one skips the second factor. An invalid or expired one is ignored (the normal MFA step follows)." }
 
     RefreshRequest:
       type: object
@@ -1149,10 +1603,15 @@ components:
     ChangePasswordRequest:
       type: object
       additionalProperties: false
-      required: [currentPassword, newPassword]
+      required: [newPassword]
+      description: Either the signed-in form (`currentPassword` with `X-Access-Token`) or the forced-change form (`changeToken` from `PASSWORD_CHANGE_REQUIRED`, no access token), never both.
+      oneOf:
+        - required: [currentPassword]
+        - required: [changeToken]
       properties:
         currentPassword: { type: string, minLength: 1, maxLength: 1024 }
         newPassword: { type: string, minLength: 1, maxLength: 1024 }
+        changeToken: { type: string, minLength: 1, maxLength: 128 }
 
     CreateUserResponse:
       type: object
@@ -1178,6 +1637,7 @@ components:
       properties:
         mfaToken: { type: string, minLength: 1, maxLength: 128 }
         code: { type: string, minLength: 6, maxLength: 16, description: Six digits from the app, or a recovery code. }
+        rememberDevice: { type: boolean, description: "Answer a `deviceToken` that lets this browser skip the code for `MFA_REMEMBER_DAYS`." }
 
     MfaPasswordRequest:
       type: object
@@ -1216,6 +1676,8 @@ components:
       properties:
         user: { $ref: "#/components/schemas/User" }
         tokens: { $ref: "#/components/schemas/TokenView" }
+        deviceToken: { type: string, description: Only after a second factor with `rememberDevice`; shown once, store it on this browser. }
+        deviceTokenExpiresAt: { type: string, format: date-time }
 
     RevokeAllResponse:
       type: object
@@ -1353,6 +1815,6 @@ components:
         apiVersion: { type: string, const: v1 }
         capabilities:
           type: array
-          items: { type: string, enum: [jwks, email-verification, password-reset, refresh-tokens] }
+          items: { type: string, enum: [jwks, email-verification, password-reset, refresh-tokens, mfa-totp, password-history, user-search, force-password-change, mfa-remember-device, sliding-sessions, passkeys] }
         schemaVersion: { type: integer, description: "SQLite PRAGMA user_version." }
         serviceCore: { type: string, description: "Installed @atc-web/atc-service-core version." }

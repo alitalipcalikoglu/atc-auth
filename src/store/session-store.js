@@ -20,6 +20,7 @@ export class SessionStore {
       byTokenHash: db.prepare(`SELECT ${C} FROM sessions WHERE token_hash = ? OR previous_token_hash = ?`),
       rotate: db.prepare(`UPDATE sessions SET previous_token_hash = token_hash, token_hash = ?, last_used_at = ?, ip = COALESCE(?, ip), user_agent = COALESCE(?, user_agent) WHERE id = ? AND revoked_at IS NULL`),
       revoke: db.prepare(`UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`),
+      extend: db.prepare(`UPDATE sessions SET expires_at = ? WHERE id = ? AND revoked_at IS NULL AND expires_at < ?`),
       revokeAllForUser: db.prepare(`UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`),
       activeForUser: db.prepare(`SELECT ${C} FROM sessions WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ? ORDER BY last_used_at DESC`),
       countActive: db.prepare(`SELECT COUNT(*) AS n FROM sessions WHERE revoked_at IS NULL AND expires_at > ?`),
@@ -67,6 +68,15 @@ export class SessionStore {
     const res = this.stmt.rotate.run(hash, now, ip, userAgent, id);
     if (res.changes !== 1) throw new Error('rotate: session missing or revoked');
     return token;
+  }
+
+  /**
+   * Sliding expiry: move `expires_at` forward, never back.
+   * @param {string} id @param {number} expiresAt
+   * @returns {boolean} whether the session was extended
+   */
+  extend(id, expiresAt) {
+    return this.stmt.extend.run(expiresAt, id, expiresAt).changes === 1;
   }
 
   /**

@@ -109,7 +109,7 @@ unknown).
 
 ## Metrics
 
-`GET /metrics`: `auth_users{status}` and `auth_sessions_active` are computed from the database at
+`GET /metrics`: `auth_users{status}`, `auth_sessions_active` and `auth_passkeys` are computed from the database at
 request time (durable); process uptime is, unavoidably, process-local.
 
 ## Logging

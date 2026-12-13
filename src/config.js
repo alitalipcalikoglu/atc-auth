@@ -60,6 +60,13 @@ export class Config {
     this.passwordBreachCheck = v.passwordBreachCheck;
     this.passwordBreachUrl = v.passwordBreachUrl;
     this.passwordBreachTimeoutMs = v.passwordBreachTimeoutMs;
+    this.mfaRememberDays = v.mfaRememberDays;
+    this.sessionSliding = v.sessionSliding;
+    this.sessionMaxLifetimeMs = v.sessionMaxLifetimeMs;
+    this.rpId = v.rpId;
+    this.rpOrigins = v.rpOrigins;
+    this.passkeyPasswordless = v.passkeyPasswordless;
+    this.passkeyChallengeTtlSec = v.passkeyChallengeTtlSec;
     Object.freeze(this);
   }
 
@@ -94,6 +101,11 @@ export class Config {
     const emailLocale = r.optional('EMAIL_LOCALE') || 'tr';
     if (emailLocale !== 'tr' && emailLocale !== 'en') throw new ConfigError('EMAIL_LOCALE must be tr or en');
 
+    const refreshTokenTtlDays = r.integer('REFRESH_TOKEN_TTL_DAYS', 30, { min: 1, max: 365 });
+    const sessionMaxLifetimeMs = r.duration('SESSION_MAX_LIFETIME', 90 * 86_400_000, { min: 3_600_000, max: 730 * 86_400_000 });
+    if (sessionMaxLifetimeMs < refreshTokenTtlDays * 86_400_000) throw new ConfigError('SESSION_MAX_LIFETIME must be at least REFRESH_TOKEN_TTL_DAYS');
+    const { rpId, rpOrigins } = Config.#relyingParty(r);
+
     return new Config({
       port: r.port('PORT', 3002),
       host: r.optional('HOST') || '0.0.0.0',
@@ -112,7 +124,7 @@ export class Config {
       jwtIssuer,
       jwtAudience: r.required('JWT_AUDIENCE'),
       accessTokenTtlSec: r.integer('ACCESS_TOKEN_TTL_SEC', 900, { min: 60, max: 86_400 }),
-      refreshTokenTtlDays: r.integer('REFRESH_TOKEN_TTL_DAYS', 30, { min: 1, max: 365 }),
+      refreshTokenTtlDays,
       verifyTokenTtlMin: r.integer('VERIFY_TOKEN_TTL_MIN', 1_440, { min: 5 }),
       resetTokenTtlMin: r.integer('RESET_TOKEN_TTL_MIN', 60, { min: 5, max: 1_440 }),
       passwordMinLength: r.integer('PASSWORD_MIN_LENGTH', 10, { min: 8, max: 128 }),
@@ -141,7 +153,40 @@ export class Config {
       passwordBreachCheck: r.boolean('PASSWORD_BREACH_CHECK', false),
       passwordBreachUrl: Config.#origin(r.url('PASSWORD_BREACH_URL') || 'https://api.pwnedpasswords.com', 'PASSWORD_BREACH_URL'),
       passwordBreachTimeoutMs: r.integer('PASSWORD_BREACH_TIMEOUT_MS', 2_000, { min: 200, max: 10_000 }),
+      mfaRememberDays: r.integer('MFA_REMEMBER_DAYS', 30, { min: 0, max: 365 }),
+      sessionSliding: r.boolean('SESSION_SLIDING', false),
+      sessionMaxLifetimeMs,
+      rpId,
+      rpOrigins,
+      passkeyPasswordless: r.boolean('PASSKEY_PASSWORDLESS', false),
+      passkeyChallengeTtlSec: r.integer('PASSKEY_CHALLENGE_TTL_SEC', 300, { min: 30, max: 1_800 }),
     });
+  }
+
+  /**
+   * `RP_ID` (a hostname such as `example.com`; browsers only accept a registrable suffix of the
+   * page's host) and `RP_ORIGINS` (the page origins, `https://` unless `ALLOW_INSECURE_URLS=true`
+   * for a local install). Both or neither; without them the passkey routes answer `503`.
+   * @param {EnvReader} r
+   * @returns {{ rpId: string|null, rpOrigins: string[] }}
+   */
+  static #relyingParty(r) {
+    const rpId = r.optional('RP_ID');
+    const origins = r.list('RP_ORIGINS');
+    if (!rpId && origins.length === 0) return { rpId: null, rpOrigins: [] };
+    if (!rpId || origins.length === 0) throw new ConfigError('RP_ID and RP_ORIGINS must be set together');
+    if (!/^(?=.{1,253}$)[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/.test(rpId)) throw new ConfigError('RP_ID must be a lower-case hostname such as example.com');
+    const insecure = r.boolean('ALLOW_INSECURE_URLS', false);
+    for (const o of origins) {
+      /** @type {URL} */
+      let u;
+      try { u = new URL(o); } catch { throw new ConfigError(`RP_ORIGINS entry "${o}" is not a URL`); }
+      if (u.origin !== o) throw new ConfigError(`RP_ORIGINS entry "${o}" must be a bare origin (scheme, host, optional port)`);
+      if (u.protocol !== 'https:' && !(u.protocol === 'http:' && insecure)) throw new ConfigError(`RP_ORIGINS entry "${o}" must be https (http needs ALLOW_INSECURE_URLS=true)`);
+      const host = u.hostname.toLowerCase();
+      if (host !== rpId && !host.endsWith(`.${rpId}`)) throw new ConfigError(`RP_ORIGINS entry "${o}" is not on RP_ID ${rpId}`);
+    }
+    return { rpId, rpOrigins: origins };
   }
 
   /** 32-byte key as 64 hex characters, or null when unset. @param {string} value @param {string} name */

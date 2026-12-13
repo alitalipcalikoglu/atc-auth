@@ -7,6 +7,7 @@ import { AuditEvents } from '../src/domain/audit-events.js';
 export const API_KEY = 'k'.repeat(40);
 export const OTHER_KEY = 'o'.repeat(40);
 export const READ_KEY = 'r'.repeat(40);
+export const ADMIN_KEY = 'a'.repeat(40);
 
 /** Fresh ES256 key pair as PEM strings. */
 export function testKeyPair() {
@@ -22,8 +23,9 @@ export function fullEnv() {
   return {
     // "test" is readwrite + proxy-trusted (most tests forward X-Client-IP through it); "other" is
     // plain (no role, no proxy) so it doubles as the "cannot spoof IP" negative-test key; "reader"
-    // is read-only, for the "cannot register" negative test.
-    AUTH_API_KEYS: `test:${API_KEY}:readwrite:proxy,other:${OTHER_KEY},reader:${READ_KEY}:read`,
+    // is read-only, for the "cannot register" negative test; "admin" (below) is for the admin-only routes.
+    // "admin" may force a password change, set a temporary password and unlock an account.
+    AUTH_API_KEYS: `test:${API_KEY}:readwrite:proxy,other:${OTHER_KEY},reader:${READ_KEY}:read,admin:${ADMIN_KEY}:admin:proxy`,
     JWT_PRIVATE_KEY_PATH: '/keys/jwt-private.pem',
     JWT_ISSUER: 'https://auth.test.local',
     JWT_AUDIENCE: 'test-app',
@@ -91,7 +93,7 @@ export class FakeMailer {
     this.#push('change', m);
   }
 
-  /** @param {{ to: string, name: string|null, kind: string, details: Record<string, string> }} m */
+  /** @param {{ to: string, name: string|null, kind: import('../src/domain/mailer.js').NoticeKind, details: Record<string, string> }} m */
   async sendNotice(m) {
     this.notices.push(m);
   }
@@ -163,6 +165,13 @@ export async function testAuthService(envOverrides = {}, publisher = undefined, 
       passwordHistory: config.passwordHistory,
       mfaChallengeTtlMs: config.mfaChallengeTtlSec * 1000,
       mfaIssuer: config.appName,
+      mfaRememberMs: config.mfaRememberDays * 86_400_000,
+      sessionSliding: config.sessionSliding,
+      sessionMaxLifetimeMs: config.sessionMaxLifetimeMs,
+      rpId: config.rpId,
+      rpOrigins: config.rpOrigins,
+      passkeyPasswordless: config.passkeyPasswordless,
+      passkeyChallengeTtlMs: config.passkeyChallengeTtlSec * 1000,
     },
     now: () => clock.now,
   });

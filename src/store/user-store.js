@@ -5,7 +5,9 @@ import { Ids } from '@atc-web/atc-service-core/ids';
 
 /** Persistence for the `users` table. Emails are stored lower-cased and trimmed. */
 export class UserStore {
-  static COLUMNS = 'id, email, name, password_hash, status, email_verified_at, failed_logins, locked_until, password_changed_at, created_at, updated_at, (SELECT enabled_at FROM user_mfa WHERE user_id = users.id) AS mfa_enabled_at';
+  static COLUMNS = 'id, email, name, password_hash, status, email_verified_at, failed_logins, locked_until, must_change_password, password_changed_at, created_at, updated_at, (SELECT enabled_at FROM user_mfa WHERE user_id = users.id) AS mfa_enabled_at, (SELECT COUNT(*) FROM passkeys WHERE user_id = users.id) AS passkey_count';
+  /** Shortest `q` the trigram index answers; the API refuses shorter ones. */
+  static MIN_SEARCH_LENGTH = 3;
 
   /** @param {Database} db */
   constructor(db) {
@@ -15,6 +17,9 @@ export class UserStore {
       byId: db.prepare(`SELECT ${C} FROM users WHERE id = ?`),
       byEmail: db.prepare(`SELECT ${C} FROM users WHERE email = ?`),
       list: db.prepare(`SELECT ${C} FROM users WHERE (created_at < ? OR (created_at = ? AND id < ?)) ORDER BY created_at DESC, id DESC LIMIT ?`),
+      search: db.prepare(`SELECT ${C} FROM users WHERE id IN (SELECT user_id FROM users_fts WHERE users_fts MATCH ?) AND (created_at < ? OR (created_at = ? AND id < ?)) ORDER BY created_at DESC, id DESC LIMIT ?`),
+      unlock: db.prepare(`UPDATE users SET failed_logins = 0, locked_until = NULL, updated_at = ? WHERE id = ?`),
+      setMustChange: db.prepare(`UPDATE users SET must_change_password = ?, updated_at = ? WHERE id = ?`),
       count: db.prepare(`SELECT COUNT(*) AS n FROM users`),
       countByStatus: db.prepare(`SELECT status, COUNT(*) AS n FROM users GROUP BY status`),
       setPassword: db.prepare(`UPDATE users SET password_hash = ?, password_changed_at = ?, failed_logins = 0, locked_until = NULL, updated_at = ? WHERE id = ?`),
@@ -65,6 +70,28 @@ export class UserStore {
    */
   list({ limit, before = { createdAt: Number.MAX_SAFE_INTEGER, id: '￿' } }) {
     return /** @type {UserRow[]} */ (this.stmt.list.all(before.createdAt, before.createdAt, before.id, limit));
+  }
+
+  /**
+   * Name or e-mail prefix/substring match (case-insensitive), newest first, keyset pagination.
+   * `q` is matched as one phrase through the trigram index: `ali@ex` finds `ali@example.com`.
+   * @param {string} q  At least {@link UserStore.MIN_SEARCH_LENGTH} characters.
+   * @param {{ limit: number, before?: { createdAt: number, id: string } }} page
+   * @returns {UserRow[]}
+   */
+  search(q, { limit, before = { createdAt: Number.MAX_SAFE_INTEGER, id: '￿' } }) {
+    const phrase = `"${q.trim().replace(/"/g, '""')}"`;
+    return /** @type {UserRow[]} */ (this.stmt.search.all(phrase, before.createdAt, before.createdAt, before.id, limit));
+  }
+
+  /** Clear the account-wide failure counter and lock. @param {string} id @param {number} [now] */
+  unlock(id, now = Date.now()) {
+    this.stmt.unlock.run(now, id);
+  }
+
+  /** Require (or stop requiring) a new password at the next sign-in. @param {string} id @param {boolean} on @param {number} [now] */
+  setMustChangePassword(id, on, now = Date.now()) {
+    this.stmt.setMustChange.run(on ? 1 : 0, now, id);
   }
 
   /** @returns {{ total: number, active: number, disabled: number }} */

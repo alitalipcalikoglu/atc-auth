@@ -10,8 +10,12 @@ Scenario-driven walkthroughs of every feature. Requests to `/v1/*` need `Authori
 | [Forgot and reset password](password-reset.md) | Reset link by email, single-use token, sessions revoked |
 | [Change password](password-change.md) | Authenticated change with `X-Access-Token`, keeps the current session |
 | [Two-step sign-in (MFA)](mfa.md) | TOTP enrolment, recovery codes, `MFA_REQUIRED` and the second step, turning off, admin reset |
+| [Remembered devices](remembered-devices.md) | `rememberDevice` after the code, skipping the second factor with a device token, listing and forgetting devices |
+| [Passkeys](passkeys.md) | Registering a WebAuthn credential, passkey as second factor, passwordless sign-in, counter regression, removal |
+| [Forced password change and unlock](forced-password-change.md) | `mustChangePassword`, a temporary password, `PASSWORD_CHANGE_REQUIRED` and the change token, admin unlock |
+| [Sliding sessions](sliding-sessions.md) | `SESSION_SLIDING`, `SESSION_MAX_LIFETIME`, what the default (absolute) behaviour is |
 | [Lockout and password policy](lockout-and-policy.md) | Brute-force lockout, `Retry-After`, what passwords are rejected |
-| [User administration](user-administration.md) | List, look up, disable, delete users; sessions; audit log |
+| [User administration](user-administration.md) | List, search, look up, disable, delete users; sessions; audit log |
 | [Signing key rotation](key-rotation.md) | Rotate the ES256 key pair without logging anyone out |
 | [Operations](operations.md) | Health, readiness, metrics, environment, PM2, Docker |
 | [Events](events.md) | `auth.user.*` lifecycle events through atc-webhook-out |

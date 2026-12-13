@@ -145,7 +145,7 @@ export class AuthApi {
     registerInfo(app, {
       service: 'atc-auth',
       version: this.version,
-      capabilities: ['jwks', 'email-verification', 'password-reset', 'refresh-tokens', 'mfa-totp', 'password-history'],
+      capabilities: ['jwks', 'email-verification', 'password-reset', 'refresh-tokens', 'mfa-totp', 'password-history', 'user-search', 'force-password-change', 'mfa-remember-device', 'sliding-sessions', 'passkeys'],
       schemaVersion: this.db.schemaVersion,
     });
     app.get('/.well-known/jwks.json', { logLevel: 'warn' }, async (_request, reply) => {
@@ -187,13 +187,14 @@ export class AuthApi {
     });
 
     api.get('/users', { schema: { querystring: Schemas.listUsersQuery } }, async (request) => {
-      const q = /** @type {{ email?: string, limit?: string, cursor?: string }} */ (request.query);
+      const q = /** @type {{ email?: string, q?: string, limit?: string, cursor?: string }} */ (request.query);
       if (q.email) {
         const u = this.users.byEmail(q.email);
         return { items: u ? [Views.user(u)] : [], nextCursor: null };
       }
       const limit = q.limit ? Number(q.limit) : 20;
-      const rows = this.users.list({ limit: limit + 1, before: q.cursor ? UserCursor.decode(q.cursor) : undefined });
+      const page = { limit: limit + 1, before: q.cursor ? UserCursor.decode(q.cursor) : undefined };
+      const rows = q.q ? this.users.search(q.q, page) : this.users.list(page);
       const items = rows.slice(0, limit);
       const last = items.at(-1);
       return { items: items.map(Views.user), nextCursor: rows.length > limit && last ? UserCursor.encode(last) : null };
@@ -207,9 +208,14 @@ export class AuthApi {
 
     api.patch('/users/:id', { schema: { params: Schemas.idParams, body: Schemas.patchUser }, preValidation: ApiKeyAuth.require('write') }, async (request) => {
       const { id } = /** @type {{ id: string }} */ (request.params);
-      const body = /** @type {{ email?: string, name?: string|null, status?: 'active'|'disabled' }} */ (request.body);
+      const body = /** @type {{ email?: string, name?: string|null, status?: 'active'|'disabled', mustChangePassword?: boolean, password?: string }} */ (request.body);
+      if ((body.mustChangePassword !== undefined || body.password !== undefined) && !ApiKeyAuth.hasRole(request, 'admin')) throw new AuthError('FORBIDDEN', 'mustChangePassword and password need an API key with the "admin" role');
       return { user: Views.user(await s.adminPatch(id, body, ctx(request))) };
     });
+
+    api.post('/users/:id/unlock', { config: { idempotent: true }, schema: { params: Schemas.idParams }, preValidation: ApiKeyAuth.require('admin') }, async (request) => ({
+      user: Views.user(s.adminUnlock(/** @type {{ id: string }} */ (request.params).id, ctx(request))),
+    }));
 
     api.get('/users/:id/export', { schema: { params: Schemas.idParams } }, async (request) => s.exportUser(/** @type {{ id: string }} */ (request.params).id));
 
@@ -238,6 +244,33 @@ export class AuthApi {
       return reply.code(204).send();
     });
 
+    // ---- remembered devices and passkeys of a user (administration, or the user's own through the backend)
+    api.get('/users/:id/devices', { schema: { params: Schemas.idParams } }, async (request) => ({
+      items: s.listDevices(/** @type {{ id: string }} */ (request.params).id).map(Views.device),
+      nextCursor: null,
+    }));
+
+    api.delete('/users/:id/devices', { schema: { params: Schemas.idParams }, preValidation: ApiKeyAuth.require('write') }, async (request) => ({
+      forgotten: s.forgetAllDevices(/** @type {{ id: string }} */ (request.params).id, ctx(request)),
+    }));
+
+    api.delete('/users/:id/devices/:did', { schema: { params: Schemas.idDeviceParams }, preValidation: ApiKeyAuth.require('write') }, async (request, reply) => {
+      const { id, did } = /** @type {{ id: string, did: string }} */ (request.params);
+      s.forgetDevice(id, did, ctx(request));
+      return reply.code(204).send();
+    });
+
+    api.get('/users/:id/passkeys', { schema: { params: Schemas.idParams } }, async (request) => ({
+      items: s.listPasskeys(/** @type {{ id: string }} */ (request.params).id).map(Views.passkey),
+      nextCursor: null,
+    }));
+
+    api.delete('/users/:id/passkeys/:pkid', { schema: { params: Schemas.idPasskeyParams }, preValidation: ApiKeyAuth.require('write') }, async (request, reply) => {
+      const { id, pkid } = /** @type {{ id: string, pkid: string }} */ (request.params);
+      await s.removePasskey(id, pkid, ctx(request));
+      return reply.code(204).send();
+    });
+
     api.get('/users/:id/events', { schema: { params: Schemas.idParams, querystring: Schemas.listEventsQuery } }, async (request) => {
       const { id } = /** @type {{ id: string }} */ (request.params);
       const q = /** @type {{ limit?: string, cursor?: string }} */ (request.query);
@@ -249,15 +282,16 @@ export class AuthApi {
     });
 
     // ---- authentication flows
-    api.post('/auth/login', { schema: { body: Schemas.login } }, async (request) => {
-      const { user, tokens } = await s.login(/** @type {any} */ (request.body), ctx(request));
-      return { user: Views.user(user), tokens: Views.tokens(tokens) };
-    });
+    api.post('/auth/login', { schema: { body: Schemas.login } }, async (request) => Views.signIn(await s.login(/** @type {any} */ (request.body), ctx(request))));
 
-    api.post('/auth/login/mfa', { schema: { body: Schemas.loginMfa } }, async (request) => {
-      const { user, tokens } = await s.loginMfa(/** @type {{ mfaToken: string, code: string }} */ (request.body), ctx(request));
-      return { user: Views.user(user), tokens: Views.tokens(tokens) };
-    });
+    api.post('/auth/login/mfa', { schema: { body: Schemas.loginMfa } }, async (request) => Views.signIn(await s.loginMfa(/** @type {any} */ (request.body), ctx(request))));
+
+    // ---- passkeys at sign-in: second factor after the password (mfaToken) or passwordless
+    api.post('/auth/login/passkey/options', { schema: { body: Schemas.passkeySigninOptions } }, async (request) => ({
+      options: s.passkeySigninOptions(/** @type {{ mfaToken?: string }} */ (request.body), ctx(request)),
+    }));
+
+    api.post('/auth/login/passkey', { schema: { body: Schemas.loginPasskey } }, async (request) => Views.signIn(await s.loginPasskey(/** @type {any} */ (request.body), ctx(request))));
 
     api.post('/auth/refresh', { schema: { body: Schemas.refresh } }, async (request) => {
       const { user, tokens } = await s.refresh(/** @type {{ refreshToken: string }} */ (request.body).refreshToken, ctx(request));
@@ -302,10 +336,15 @@ export class AuthApi {
     }));
 
     // The end user's access token travels in X-Access-Token; the API key stays in Authorization.
+    // A forced change (403 PASSWORD_CHANGE_REQUIRED at sign-in) uses the change token instead: no session exists yet.
     api.post('/auth/password/change', { schema: { body: Schemas.changePassword } }, async (request, reply) => {
+      const body = /** @type {{ currentPassword?: string, newPassword: string, changeToken?: string }} */ (request.body);
+      if (body.changeToken !== undefined) {
+        await s.changePasswordWithToken({ changeToken: body.changeToken, newPassword: body.newPassword }, ctx(request));
+        return reply.code(204).send();
+      }
       const claims = await this.#endUser(request);
-      const body = /** @type {{ currentPassword: string, newPassword: string }} */ (request.body);
-      await s.changePassword({ userId: claims.sub, sessionId: claims.sid, ...body }, ctx(request));
+      await s.changePassword({ userId: claims.sub, sessionId: claims.sid, currentPassword: /** @type {string} */ (body.currentPassword), newPassword: body.newPassword }, ctx(request));
       return reply.code(204).send();
     });
 
@@ -322,6 +361,15 @@ export class AuthApi {
     api.post('/auth/mfa/recovery-codes', { schema: { body: Schemas.disableMfa } }, async (request) => ({
       recoveryCodes: await s.mfaRecoveryCodes((await this.#endUser(request)).sub, /** @type {{ password: string, code: string }} */ (request.body), ctx(request)),
     }));
+
+    // ---- the end user's own passkeys (X-Access-Token); the password is proved again before a new one is bound
+    api.post('/auth/passkeys/options', { schema: { body: Schemas.passwordOnly } }, async (request) => ({
+      options: await s.passkeyRegistrationOptions((await this.#endUser(request)).sub, /** @type {{ password: string }} */ (request.body).password, ctx(request)),
+    }));
+    api.post('/auth/passkeys', { schema: { body: Schemas.registerPasskey } }, async (request, reply) => {
+      const passkey = await s.registerPasskey((await this.#endUser(request)).sub, /** @type {any} */ (request.body), ctx(request));
+      return reply.code(201).send({ passkey: Views.passkey(passkey) });
+    });
 
     // ---- administration of a user's MFA
     api.delete('/users/:id/mfa', { schema: { params: Schemas.idParams }, preValidation: ApiKeyAuth.require('write') }, async (request, reply) => {
@@ -355,6 +403,9 @@ export class AuthApi {
         '# HELP auth_sessions_active Sessions that are neither revoked nor expired.',
         '# TYPE auth_sessions_active gauge',
         `auth_sessions_active ${this.sessions.countActive()}`,
+        '# HELP auth_passkeys Registered passkeys.',
+        '# TYPE auth_passkeys gauge',
+        `auth_passkeys ${this.service.passkeys.count()}`,
         ...AuditMetrics.lines(this.audit),
         ...(this.publisher?.metricLines() ?? []),
         '# HELP auth_process_uptime_seconds Process uptime.',

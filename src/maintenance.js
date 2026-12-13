@@ -1,6 +1,7 @@
 /**
- * Periodic retention job: drops expired/revoked sessions, spent action tokens and old audit
- * events. Runs once at start and then on an interval.
+ * Periodic retention job: drops expired/revoked sessions, spent action tokens, expired MFA and
+ * passkey challenges, expired remembered devices and old audit events. Runs once at start and then
+ * on an interval.
  */
 export class Maintenance {
   static INTERVAL_MS = 3_600_000;
@@ -16,10 +17,12 @@ export class Maintenance {
    * @param {{ eventRetentionDays: number }} deps.options
    * @param {import('./store/guard-store.js').GuardStore} [deps.guard]
    * @param {import('./store/mfa-store.js').MfaStore} [deps.mfa]
+   * @param {import('./store/passkey-store.js').PasskeyStore} [deps.passkeys]
    */
-  constructor({ sessions, tokens, events, log, options, guard, mfa }) {
+  constructor({ sessions, tokens, events, log, options, guard, mfa, passkeys }) {
     this.guard = guard;
     this.mfa = mfa;
+    this.passkeys = passkeys;
     this.sessions = sessions;
     this.tokens = tokens;
     this.events = events;
@@ -49,6 +52,8 @@ export class Maintenance {
         tokens: this.tokens.purge(now, now - Maintenance.USED_TOKEN_KEEP_MS),
         guard: this.guard?.purge(now) ?? 0,
         mfaChallenges: this.mfa?.purgeChallenges(now) ?? 0,
+        devices: this.mfa?.purgeDevices(now) ?? 0,
+        passkeyChallenges: this.passkeys?.purgeChallenges(now) ?? 0,
         events: this.events.purge(now - this.options.eventRetentionDays * 86_400_000),
       };
       if (result.sessions || result.tokens || result.events || result.guard) this.log.info(result, 'maintenance purged rows');

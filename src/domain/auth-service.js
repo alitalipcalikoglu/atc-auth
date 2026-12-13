@@ -1,12 +1,16 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { PasswordHasher } from '../crypto/password.js';
 import { Totp } from '../crypto/totp.js';
+import { Cose, WebAuthn, WebAuthnError } from '../crypto/webauthn.js';
 import { MfaStore } from '../store/mfa-store.js';
+import { PasskeyStore } from '../store/passkey-store.js';
 import { UserStore } from '../store/user-store.js';
 import { AuthError } from './errors.js';
 
 /** @typedef {import('../types.js').UserRow} UserRow */
 /** @typedef {import('../types.js').SessionRow} SessionRow */
+/** @typedef {import('../types.js').DeviceRow} DeviceRow */
+/** @typedef {import('../types.js').PasskeyRow} PasskeyRow */
 /** @typedef {import('../types.js').Logger} Logger */
 /** @typedef {import('../crypto/jwt.js').JwtSigner} JwtSigner */
 /** @typedef {import('../store/session-store.js').SessionStore} SessionStore */
@@ -33,6 +37,26 @@ import { AuthError } from './errors.js';
  */
 
 /**
+ * A completed sign-in. `device` is present only when the client asked to be remembered after a
+ * second factor: the plain token is shown once.
+ * @typedef {object} SignIn
+ * @property {UserRow} user
+ * @property {TokenPair} tokens
+ * @property {{ token: string, expiresAt: number }} [device]
+ */
+
+/**
+ * The browser's `PublicKeyCredential` as `JSON.stringify` of its `toJSON()` form: every binary
+ * field base64url. Registration carries `attestationObject`, sign-in `authenticatorData`,
+ * `signature` and (for discoverable credentials) `userHandle`.
+ * @typedef {object} PasskeyCredential
+ * @property {string} id
+ * @property {string} [rawId]
+ * @property {'public-key'} [type]
+ * @property {{ clientDataJSON: string, attestationObject?: string, authenticatorData?: string, signature?: string, userHandle?: string|null, transports?: string[] }} response
+ */
+
+/**
  * @typedef {object} AuthServiceOptions
  * @property {number} refreshTtlMs
  * @property {number} verifyTtlMs
@@ -50,6 +74,14 @@ import { AuthError } from './errors.js';
  * @property {number} [passwordHistory]    Earlier passwords a new one may not repeat (0 = off).
  * @property {number} [mfaChallengeTtlMs]  Time between the password step and the code at sign-in.
  * @property {string} [mfaIssuer]          Shown in authenticator apps.
+ * @property {number} [mfaRememberMs]      How long a remembered device skips the second factor (0 = off).
+ * @property {boolean} [sessionSliding]    Refresh moves the session expiry forward (capped by `sessionMaxLifetimeMs`).
+ * @property {number} [sessionMaxLifetimeMs]  Absolute cap of a sliding session from sign-in.
+ * @property {number} [changeTokenTtlMs]   Life of the token a forced password change hands out at sign-in.
+ * @property {string|null} [rpId]          WebAuthn relying-party id; null = passkeys unavailable.
+ * @property {string[]} [rpOrigins]        Browser origins allowed in passkey ceremonies.
+ * @property {boolean} [passkeyPasswordless]  A passkey with user verification signs in on its own.
+ * @property {number} [passkeyChallengeTtlMs]
  */
 
 /**
@@ -73,12 +105,14 @@ export class AuthService {
    * @param {AuthServiceOptions} deps.options
    * @param {{ publish: (type: string, data?: unknown) => boolean }} [deps.publisher]  Domain events for webhook-out; ids only, no personal data.
    * @param {MfaStore} [deps.mfa]
+   * @param {PasskeyStore} [deps.passkeys]
    * @param {{ seal: (text: string) => string, open: (sealed: string) => string }|null} [deps.mfaBox]  Seals TOTP secrets; null = MFA unavailable.
    * @param {{ count: (password: string) => Promise<number|null> }|null} [deps.breach]  Optional breached-password check.
    * @param {() => number} [deps.now]
    */
-  constructor({ db, users, sessions, tokens, events, guard, hasher, policy, jwt, mailer, log, options, publisher, mfa, mfaBox = null, breach = null, now = Date.now }) {
+  constructor({ db, users, sessions, tokens, events, guard, hasher, policy, jwt, mailer, log, options, publisher, mfa, passkeys, mfaBox = null, breach = null, now = Date.now }) {
     this.mfa = mfa ?? new MfaStore(db);
+    this.passkeys = passkeys ?? new PasskeyStore(db);
     this.mfaBox = mfaBox;
     this.breach = breach;
     this.db = db;
@@ -162,10 +196,13 @@ export class AuthService {
 
   /**
    * Password step. Without MFA the session starts here. With MFA it throws `MFA_REQUIRED` carrying a
-   * short-lived `mfaToken` in its details, and {@link loginMfa} finishes the sign-in with a code.
-   * @param {{ email: string, password: string }} input
+   * short-lived `mfaToken` in its details, and {@link loginMfa} finishes the sign-in with a code;
+   * a valid `deviceToken` from an earlier "remember this device" skips that step. An account that
+   * must change its password gets `PASSWORD_CHANGE_REQUIRED` (with a change token) once every
+   * factor it has passed.
+   * @param {{ email: string, password: string, deviceToken?: string }} input
    * @param {Ctx} ctx
-   * @returns {Promise<{ user: UserRow, tokens: TokenPair }>}
+   * @returns {Promise<SignIn>}
    */
   async login(input, ctx) {
     const now = this.now();
@@ -185,6 +222,14 @@ export class AuthService {
     // synchronous and goes inside it.
     const rehash = this.hasher.needsRehash(user.password_hash) ? await this.hasher.hash(input.password) : null;
     if (user.mfa_enabled_at !== null) {
+      const device = input.deviceToken ? this.mfa.deviceByToken(input.deviceToken, now) : undefined;
+      if (device && device.user_id === user.id) {
+        this.db.transaction(() => {
+          this.mfa.touchDevice(device.id, ctx.ip, now);
+          this.events.record({ userId: user.id, type: 'login.mfa_skipped', ip: ctx.ip, meta: { deviceId: device.id } }, now);
+        });
+        return this.#startSession(user, ctx, rehash, { method: 'password+device' });
+      }
       const ttl = this.options.mfaChallengeTtlMs ?? 300_000;
       const mfaToken = this.db.transaction(() => {
         if (rehash) this.users.setPassword(user.id, rehash, now);
@@ -193,15 +238,17 @@ export class AuthService {
       });
       throw new AuthError('MFA_REQUIRED', 'enter the code from your authenticator app or a recovery code', { mfaToken, mfaTokenExpiresAt: new Date(now + ttl).toISOString() });
     }
-    return this.#startSession(user, ctx, rehash);
+    return this.#startSession(user, ctx, rehash, { method: 'password' });
   }
 
   /**
    * Second step of a sign-in with MFA: the challenge from {@link login} and a TOTP or recovery code.
    * Wrong codes count toward the same lockout as wrong passwords; a challenge allows five tries.
-   * @param {{ mfaToken: string, code: string }} input
+   * With `rememberDevice` (and `MFA_REMEMBER_DAYS` > 0) the answer carries a device token that lets
+   * this browser skip the code next time.
+   * @param {{ mfaToken: string, code: string, rememberDevice?: boolean }} input
    * @param {Ctx} ctx
-   * @returns {Promise<{ user: UserRow, tokens: TokenPair }>}
+   * @returns {Promise<SignIn>}
    */
   async loginMfa(input, ctx) {
     const now = this.now();
@@ -230,24 +277,43 @@ export class AuthService {
       this.guard.clear(user.id, addr);
       if (method === 'recovery') this.events.record({ userId: user.id, type: 'mfa.recovery_code_used', ip: ctx.ip, meta: { left: this.mfa.recoveryCodesLeft(user.id) } }, now);
     });
-    return this.#startSession(user, ctx, null);
+    return this.#startSession(user, ctx, null, { method: `password+${method}`, remember: input.rememberDevice === true });
   }
 
   /**
-   * The session part of a sign-in (shared by the password-only and the MFA path).
+   * The session part of a sign-in (shared by the password-only, the MFA and the passkey paths). A
+   * forced password change is answered here, after every factor, with a short-lived change token.
    * @param {UserRow} user @param {Ctx} ctx @param {string|null} rehash
-   * @returns {Promise<{ user: UserRow, tokens: TokenPair }>}
+   * @param {{ method: string, remember?: boolean }} how  `method` goes into the audit event; `remember` issues a device token.
+   * @returns {Promise<SignIn>}
    */
-  async #startSession(user, ctx, rehash) {
+  async #startSession(user, ctx, rehash, how) {
     const now = this.now();
+    if (user.must_change_password) {
+      const ttl = this.options.changeTokenTtlMs ?? 600_000;
+      const changeToken = this.db.transaction(() => {
+        if (rehash) this.users.setPassword(user.id, rehash, now);
+        this.events.record({ userId: user.id, type: 'login.password_change_required', ip: ctx.ip }, now);
+        return this.tokens.issue({ userId: user.id, purpose: 'change_password', ttlMs: ttl }, now);
+      });
+      throw new AuthError('PASSWORD_CHANGE_REQUIRED', 'a new password must be set before signing in', { changeToken, changeTokenExpiresAt: new Date(now + ttl).toISOString() });
+    }
     const device = createHash('sha256').update(ctx.userAgent ?? '').digest('hex').slice(0, 24);
-    const { session, refreshToken, newDevice } = this.db.transaction(() => {
+    const rememberMs = how.remember ? this.options.mfaRememberMs ?? 0 : 0;
+    const { session, refreshToken, newDevice, remembered } = this.db.transaction(() => {
       // The only place failure counters are cleared: every factor the account requires has passed.
       this.users.recordLoginSuccess(user.id, now);
       this.guard.clear(user.id, ctx.ip ?? 'unknown');
       if (rehash) this.users.setPassword(user.id, rehash, now);
       const created = this.sessions.create({ userId: user.id, ttlMs: this.options.refreshTtlMs, ip: ctx.ip, userAgent: ctx.userAgent }, now);
-      this.events.record({ userId: user.id, type: 'login.succeeded', ip: ctx.ip, meta: { sessionId: created.session.id } }, now);
+      this.events.record({ userId: user.id, type: 'login.succeeded', ip: ctx.ip, meta: { sessionId: created.session.id, method: how.method } }, now);
+      /** @type {{ token: string, expiresAt: number }|undefined} */
+      let rememberedDevice;
+      if (rememberMs > 0) {
+        const r = this.mfa.rememberDevice({ userId: user.id, ttlMs: rememberMs, ip: ctx.ip, userAgent: ctx.userAgent }, now);
+        this.events.record({ userId: user.id, type: 'mfa.device_remembered', ip: ctx.ip, meta: { deviceId: r.device.id } }, now);
+        rememberedDevice = { token: r.token, expiresAt: r.device.expires_at };
+      }
       // Session cap: the least recently used sessions beyond MAX_SESSIONS are signed out.
       if (this.options.maxSessions > 0) {
         for (const old of this.sessions.activeForUser(user.id, now).slice(this.options.maxSessions)) {
@@ -256,17 +322,19 @@ export class AuthService {
       }
       const isNew = this.guard.seenDevice(user.id, device, now);
       if (isNew) this.events.record({ userId: user.id, type: 'login.new_device', ip: ctx.ip, meta: { sessionId: created.session.id } }, now);
-      return { ...created, newDevice: isNew };
+      return { ...created, newDevice: isNew, remembered: rememberedDevice };
     });
     if (newDevice && this.options.newDeviceEmail) {
       try { await this.mailer.sendNotice({ to: user.email, name: user.name, kind: 'new_device', details: { ip: ctx.ip ?? '', userAgent: (ctx.userAgent ?? '').slice(0, 120) } }); } catch (err) { this.log.error({ err, userId: user.id }, 'new device notice failed'); }
     }
     const fresh = this.#requireUser(user.id);
-    return { user: fresh, tokens: await this.#tokenPair(fresh, session, refreshToken) };
+    return { user: fresh, tokens: await this.#tokenPair(fresh, session, refreshToken), ...(remembered ? { device: remembered } : {}) };
   }
 
   /**
-   * Rotate a refresh token. A replayed (already rotated) token revokes the whole session.
+   * Rotate a refresh token. A replayed (already rotated) token revokes the whole session. With
+   * `sessionSliding` the session's expiry moves to now + refresh TTL, never past sign-in +
+   * `sessionMaxLifetimeMs`; otherwise it keeps the expiry set at sign-in (the default).
    * @param {string} refreshToken
    * @param {Ctx} ctx
    * @returns {Promise<{ user: UserRow, tokens: TokenPair }>}
@@ -296,6 +364,10 @@ export class AuthService {
     }
     const { nextRefresh, updated } = this.db.transaction(() => {
       const refreshed = this.sessions.rotate(session.id, { ip: ctx.ip, userAgent: ctx.userAgent, now });
+      if (this.options.sessionSliding) {
+        const cap = session.created_at + (this.options.sessionMaxLifetimeMs ?? Number.MAX_SAFE_INTEGER);
+        this.sessions.extend(session.id, Math.min(now + this.options.refreshTtlMs, cap));
+      }
       const row = /** @type {SessionRow} */ (this.sessions.byId(session.id));
       this.events.record({ userId: user.id, type: 'session.refreshed', ip: ctx.ip, meta: { sessionId: session.id } }, now);
       return { nextRefresh: refreshed, updated: row };
@@ -425,15 +497,17 @@ export class AuthService {
       if (!this.tokens.consume(input.token, 'reset_password', now)) throw new AuthError('INVALID_TOKEN', 'reset link is invalid or expired');
       this.mfa.rememberPassword(user.id, user.password_hash, this.options.passwordHistory ?? 0, now);
       this.users.setPassword(user.id, hash, now);
+      this.users.setMustChangePassword(user.id, false, now); // a forced change is satisfied by a reset too
       this.users.markVerified(user.id, now); // proved control of the mailbox
       this.sessions.revokeAllForUser(user.id, now);
+      this.mfa.forgetAllDevices(user.id);
       this.events.record({ userId: user.id, type: 'password.reset', ip: ctx.ip }, now);
     });
     return this.#requireUser(user.id);
   }
 
   /**
-   * Change password with the current one; revokes every other session.
+   * Change password with the current one; revokes every other session and forgets remembered devices.
    * @param {{ userId: string, sessionId: string, currentPassword: string, newPassword: string }} input
    * @param {Ctx} ctx
    */
@@ -446,11 +520,39 @@ export class AuthService {
     this.db.transaction(() => {
       this.mfa.rememberPassword(user.id, user.password_hash, this.options.passwordHistory ?? 0, now);
       this.users.setPassword(user.id, hash, now);
+      this.users.setMustChangePassword(user.id, false, now);
       for (const s of this.sessions.activeForUser(user.id, now)) {
         if (s.id !== input.sessionId) this.sessions.revoke(s.id, now);
       }
+      this.mfa.forgetAllDevices(user.id);
       this.events.record({ userId: user.id, type: 'password.changed', ip: ctx.ip }, now);
     });
+  }
+
+  /**
+   * The forced change: the token from `PASSWORD_CHANGE_REQUIRED` and the new password. Clears the
+   * requirement; the user then signs in normally. The password is validated before the token is spent.
+   * @param {{ changeToken: string, newPassword: string }} input @param {Ctx} ctx
+   * @returns {Promise<UserRow>}
+   */
+  async changePasswordWithToken(input, ctx) {
+    const peek = this.tokens.peek(input.changeToken, 'change_password', this.now());
+    if (!peek) throw new AuthError('INVALID_TOKEN', 'change token is invalid or expired; sign in again');
+    const user = this.#requireUser(peek.user_id);
+    if (user.status === 'disabled') throw new AuthError('ACCOUNT_DISABLED', 'account is disabled');
+    await this.#assertNewPassword(input.newPassword, { email: user.email, user });
+    const hash = await this.hasher.hash(input.newPassword);
+    const now = this.now();
+    this.db.transaction(() => {
+      if (!this.tokens.consume(input.changeToken, 'change_password', now)) throw new AuthError('INVALID_TOKEN', 'change token is invalid or expired; sign in again');
+      this.mfa.rememberPassword(user.id, user.password_hash, this.options.passwordHistory ?? 0, now);
+      this.users.setPassword(user.id, hash, now);
+      this.users.setMustChangePassword(user.id, false, now);
+      this.sessions.revokeAllForUser(user.id, now);
+      this.mfa.forgetAllDevices(user.id);
+      this.events.record({ userId: user.id, type: 'password.changed', ip: ctx.ip, meta: { via: 'change_token' } }, now);
+    });
+    return this.#requireUser(user.id);
   }
 
   // ---------------------------------------------------------------- email address
@@ -524,21 +626,40 @@ export class AuthService {
   }
 
   /**
-   * One administrative PATCH: name, status and e-mail change together or not at all (an `EMAIL_TAKEN`
-   * on the address leaves name and status untouched). Side effects (lifecycle event, verification
-   * mail) follow the commit.
-   * @param {string} userId @param {{ name?: string|null, status?: 'active'|'disabled', email?: string }} patch @param {Ctx} ctx
+   * One administrative PATCH: name, status, e-mail, a forced password change and a temporary
+   * password change together or not at all (an `EMAIL_TAKEN` on the address leaves the rest
+   * untouched). `mustChangePassword: true` and `password` (an administrator-set temporary password,
+   * which forces a change automatically) both sign the user out everywhere; the user is mailed.
+   * Side effects (lifecycle event, mails) follow the commit.
+   * @param {string} userId @param {{ name?: string|null, status?: 'active'|'disabled', email?: string, mustChangePassword?: boolean, password?: string }} patch @param {Ctx} ctx
    * @returns {Promise<UserRow>}
    */
   async adminPatch(userId, patch, ctx) {
     const user = this.#requireUser(userId);
-    const now = this.now();
     const next = patch.email !== undefined ? UserStore.normalizeEmail(patch.email) : undefined;
     const emailChanged = next !== undefined && next !== user.email;
     if (emailChanged && this.users.byEmail(next)) throw new AuthError('EMAIL_TAKEN', 'an account with this email already exists');
     const statusChanged = patch.status !== undefined && patch.status !== user.status;
+    if (patch.password !== undefined) await this.#assertNewPassword(patch.password, { email: next ?? user.email, user });
+    const tempHash = patch.password !== undefined ? await this.hasher.hash(patch.password) : null;
+    const forceChange = patch.mustChangePassword === true || tempHash !== null;
+    const now = this.now();
     AuthService.#emailUnique(() => this.db.transaction(() => {
       if (patch.name !== undefined) this.users.setName(userId, patch.name, now);
+      if (tempHash !== null) {
+        this.mfa.rememberPassword(userId, user.password_hash, this.options.passwordHistory ?? 0, now);
+        this.users.setPassword(userId, tempHash, now);
+        this.events.record({ userId, type: 'password.reset', ip: ctx.ip, meta: { by: 'admin' } }, now);
+      }
+      if (forceChange) {
+        this.users.setMustChangePassword(userId, true, now);
+        this.sessions.revokeAllForUser(userId, now);
+        this.mfa.forgetAllDevices(userId);
+        this.events.record({ userId, type: 'password.change_required', ip: ctx.ip, meta: { by: 'admin' } }, now);
+      } else if (patch.mustChangePassword === false && user.must_change_password) {
+        this.users.setMustChangePassword(userId, false, now);
+        this.events.record({ userId, type: 'password.change_waived', ip: ctx.ip, meta: { by: 'admin' } }, now);
+      }
       if (statusChanged && patch.status) {
         this.users.setStatus(userId, patch.status, now);
         if (patch.status === 'disabled') this.sessions.revokeAllForUser(userId, now);
@@ -551,7 +672,53 @@ export class AuthService {
     }));
     if (statusChanged) this.publisher.publish(patch.status === 'disabled' ? 'auth.user.disabled' : 'auth.user.enabled', { id: userId });
     if (emailChanged) await this.#sendVerification(this.#requireUser(userId));
+    if (forceChange) await this.#notice(this.#requireUser(userId), 'password_change_required', ctx);
     return this.#requireUser(userId);
+  }
+
+  /**
+   * Administration: clear the account-wide lock and failure counter and every per-address lock, so
+   * the owner can try again now instead of waiting out `LOGIN_LOCKOUT_MIN`.
+   * @param {string} userId @param {Ctx} ctx @returns {UserRow}
+   */
+  adminUnlock(userId, ctx) {
+    const user = this.#requireUser(userId);
+    const now = this.now();
+    this.db.transaction(() => {
+      this.users.unlock(userId, now);
+      this.guard.clearUser(userId);
+      this.events.record({ userId, type: 'user.unlocked', ip: ctx.ip, meta: { by: 'admin', wasLocked: user.locked_until !== null && user.locked_until > now } }, now);
+    });
+    return this.#requireUser(userId);
+  }
+
+  // ---------------------------------------------------------------- remembered devices
+
+  /** @param {string} userId @returns {DeviceRow[]} */
+  listDevices(userId) {
+    this.#requireUser(userId);
+    return this.mfa.devicesForUser(userId, this.now());
+  }
+
+  /** @param {string} userId @param {string} deviceId @param {Ctx} ctx */
+  forgetDevice(userId, deviceId, ctx) {
+    this.#requireUser(userId);
+    const now = this.now();
+    this.db.transaction(() => {
+      if (!this.mfa.forgetDevice(userId, deviceId)) throw new AuthError('DEVICE_NOT_FOUND', 'remembered device not found');
+      this.events.record({ userId, type: 'mfa.device_forgotten', ip: ctx.ip, meta: { deviceId } }, now);
+    });
+  }
+
+  /** @param {string} userId @param {Ctx} ctx @returns {number} devices forgotten */
+  forgetAllDevices(userId, ctx) {
+    this.#requireUser(userId);
+    const now = this.now();
+    return this.db.transaction(() => {
+      const n = this.mfa.forgetAllDevices(userId);
+      this.events.record({ userId, type: 'mfa.devices_forgotten', ip: ctx.ip, meta: { count: n } }, now);
+      return n;
+    });
   }
 
   /**
@@ -615,6 +782,7 @@ export class AuthService {
       this.events.scrub(userId);
       this.guard.purgeUser(userId);
       this.mfa.purgeUser(userId);
+      this.passkeys.removeAll(userId);
       this.events.record({ userId, type: 'account.anonymized', ip: ctx.ip }, now);
     });
     this.publisher.publish('auth.user.anonymized', { id: userId });
@@ -685,6 +853,7 @@ export class AuthService {
     }
     this.db.transaction(() => {
       this.mfa.remove(userId);
+      this.mfa.forgetAllDevices(userId);
       this.events.record({ userId, type: 'mfa.disabled', ip: ctx.ip }, now);
     });
     await this.#notice(user, 'mfa_disabled', ctx);
@@ -723,9 +892,206 @@ export class AuthService {
     const now = this.now();
     this.db.transaction(() => {
       this.mfa.remove(userId);
+      this.mfa.forgetAllDevices(userId);
       this.events.record({ userId, type: 'mfa.reset', ip: ctx.ip, meta: { by: 'admin' } }, now);
     });
     await this.#notice(user, 'mfa_reset', ctx);
+  }
+
+  // ---------------------------------------------------------------- passkeys (WebAuthn)
+
+  /**
+   * Start registering a passkey for the signed-in user: the password is checked first (a leaked
+   * access token must not be able to bind an attacker's authenticator), then a one-time challenge
+   * is handed out inside `PublicKeyCredentialCreationOptions` (binary fields base64url, ready for
+   * `PublicKeyCredential.parseCreationOptionsFromJSON`).
+   * @param {string} userId @param {string} password @param {Ctx} ctx
+   */
+  async passkeyRegistrationOptions(userId, password, ctx) {
+    const rp = this.#requireRp();
+    const user = this.#requireUser(userId);
+    await this.#verifyCredentials(user, password, ctx, { failedEvent: 'passkey.failed' });
+    const now = this.now();
+    const ttlMs = this.options.passkeyChallengeTtlMs ?? 300_000;
+    const challenge = randomBytes(WebAuthn.CHALLENGE_BYTES);
+    this.passkeys.issueChallenge({ challenge, userId, kind: 'register', ttlMs }, now);
+    return {
+      rp: { id: rp.rpId, name: this.options.mfaIssuer ?? 'atc-auth' },
+      user: { id: Buffer.from(user.id).toString('base64url'), name: user.email, displayName: user.name ?? user.email },
+      challenge: challenge.toString('base64url'),
+      pubKeyCredParams: [{ type: 'public-key', alg: Cose.ES256 }, { type: 'public-key', alg: Cose.RS256 }],
+      timeout: ttlMs,
+      excludeCredentials: this.passkeys.forUser(userId).map((p) => ({ type: 'public-key', id: p.credential_id, transports: JSON.parse(p.transports) })),
+      authenticatorSelection: { residentKey: 'preferred', userVerification: 'preferred' },
+      attestation: 'none',
+    };
+  }
+
+  /**
+   * Finish registering: verify the attestation response against the challenge and store the credential.
+   * @param {string} userId @param {{ name?: string|null, credential: PasskeyCredential }} input @param {Ctx} ctx
+   * @returns {Promise<PasskeyRow>}
+   */
+  async registerPasskey(userId, input, ctx) {
+    const rp = this.#requireRp();
+    const user = this.#requireUser(userId);
+    const now = this.now();
+    const reg = this.#webauthn(userId, ctx, () => {
+      const clientDataJSON = AuthService.#b64(input.credential.response.clientDataJSON, 'clientDataJSON');
+      const attestationObject = AuthService.#b64(input.credential.response.attestationObject, 'attestationObject');
+      const client = WebAuthn.clientData(clientDataJSON, 'webauthn.create', rp.rpOrigins);
+      const ch = this.passkeys.takeChallenge(client.challenge, 'register', now);
+      if (!ch || ch.user_id !== userId) throw new WebAuthnError('challenge', 'challenge unknown, expired or issued to another user');
+      const r = WebAuthn.verifyRegistration({ clientDataJSON, attestationObject, rpId: rp.rpId, requireUv: false });
+      if (r.credentialId !== input.credential.id || (input.credential.rawId !== undefined && input.credential.rawId !== r.credentialId)) throw new WebAuthnError('credential_id', 'credential id does not match the attested credential');
+      return r;
+    });
+    if (this.passkeys.byCredentialId(reg.credentialId)) throw new AuthError('PASSKEY_EXISTS', 'this authenticator is already registered');
+    const transports = (input.credential.response.transports ?? []).filter((t) => typeof t === 'string' && t.length <= 32).slice(0, 8);
+    const name = input.name?.trim() || null;
+    const row = this.db.transaction(() => {
+      const created = this.passkeys.create({ userId, credentialId: reg.credentialId, publicKey: reg.publicKey, alg: reg.alg, signCount: reg.signCount, transports, name, backedUp: reg.backedUp }, now);
+      this.events.record({ userId, type: 'passkey.added', ip: ctx.ip, meta: { passkeyId: created.id, alg: reg.alg, format: reg.format, aaguid: reg.aaguid, userVerified: reg.userVerified } }, now);
+      return created;
+    });
+    await this.#notice(user, 'passkey_added', ctx, name ? { name } : {});
+    return row;
+  }
+
+  /**
+   * Challenge for a passkey sign-in. With `mfaToken` (the password step passed) the passkey is the
+   * second factor and the user's own credentials are listed; without it the browser must offer a
+   * discoverable credential and `PASSKEY_PASSWORDLESS` must be on.
+   * @param {{ mfaToken?: string }} input @param {Ctx} ctx
+   */
+  passkeySigninOptions(input, ctx) {
+    const rp = this.#requireRp();
+    const now = this.now();
+    /** @type {string|null} */
+    let userId = null;
+    /** @type {PasskeyRow[]} */
+    let allow = [];
+    if (input.mfaToken) {
+      const challenge = this.mfa.challenge(input.mfaToken, now);
+      if (!challenge) throw new AuthError('INVALID_TOKEN', 'sign-in step expired; start again with the password');
+      userId = challenge.user_id;
+      allow = this.passkeys.forUser(userId);
+      if (allow.length === 0) throw new AuthError('PASSKEY_NOT_FOUND', 'this account has no passkey; use a code');
+    } else if (!this.options.passkeyPasswordless) {
+      throw new AuthError('PASSKEY_NOT_ALLOWED', 'passwordless sign-in is off on this server (PASSKEY_PASSWORDLESS)');
+    }
+    void ctx;
+    const ttlMs = this.options.passkeyChallengeTtlMs ?? 300_000;
+    const challenge = randomBytes(WebAuthn.CHALLENGE_BYTES);
+    this.passkeys.issueChallenge({ challenge, userId, kind: 'signin', ttlMs }, now);
+    return {
+      challenge: challenge.toString('base64url'),
+      rpId: rp.rpId,
+      timeout: ttlMs,
+      userVerification: userId ? 'preferred' : 'required',
+      allowCredentials: allow.map((p) => ({ type: 'public-key', id: p.credential_id, transports: JSON.parse(p.transports) })),
+    };
+  }
+
+  /**
+   * Sign in with a passkey assertion: as the second factor after the password (`mfaToken`) or, when
+   * allowed, on its own with user verification. A signature counter that did not move forward is
+   * treated as a cloned authenticator: the sign-in is refused and recorded.
+   * @param {{ credential: PasskeyCredential, mfaToken?: string, rememberDevice?: boolean }} input @param {Ctx} ctx
+   * @returns {Promise<SignIn>}
+   */
+  async loginPasskey(input, ctx) {
+    const rp = this.#requireRp();
+    const now = this.now();
+    const clientDataJSON = AuthService.#b64(input.credential.response.clientDataJSON, 'clientDataJSON');
+    const authenticatorData = AuthService.#b64(input.credential.response.authenticatorData, 'authenticatorData');
+    const signature = AuthService.#b64(input.credential.response.signature, 'signature');
+    const client = this.#webauthn(null, ctx, () => WebAuthn.clientData(clientDataJSON, 'webauthn.get', rp.rpOrigins));
+    const ch = this.passkeys.takeChallenge(client.challenge, 'signin', now);
+    const passkey = this.passkeys.byCredentialId(input.credential.id);
+    if (!ch || !passkey) {
+      this.events.record({ userId: passkey?.user_id ?? null, type: 'passkey.failed', ip: ctx.ip, meta: { reason: ch ? 'unknown_credential' : 'challenge' } }, now);
+      throw new AuthError('PASSKEY_INVALID', ch ? 'unknown credential' : 'challenge unknown or expired; start again', { reason: ch ? 'unknown_credential' : 'challenge' });
+    }
+    const user = this.#requireUser(passkey.user_id);
+    /** @type {string|null} */
+    let mfaChallengeHash = null;
+    let method = 'passkey';
+    if (input.mfaToken) {
+      const challenge = this.mfa.challenge(input.mfaToken, now);
+      if (!challenge) throw new AuthError('INVALID_TOKEN', 'sign-in step expired; start again with the password');
+      if (challenge.user_id !== user.id || ch.user_id !== user.id) throw new AuthError('PASSKEY_INVALID', 'this passkey belongs to another account', { reason: 'user_mismatch' });
+      mfaChallengeHash = challenge.token_hash;
+      method = 'password+passkey';
+    } else {
+      if (!this.options.passkeyPasswordless) throw new AuthError('PASSKEY_NOT_ALLOWED', 'passwordless sign-in is off on this server (PASSKEY_PASSWORDLESS)');
+      if (ch.user_id !== null) throw new AuthError('PASSKEY_INVALID', 'this challenge was issued for a second-factor sign-in', { reason: 'challenge_kind' });
+      const handle = input.credential.response.userHandle;
+      if (handle && Buffer.from(handle, 'base64url').toString() !== user.id) throw new AuthError('PASSKEY_INVALID', 'user handle does not match the credential', { reason: 'user_handle' });
+    }
+    if (user.status === 'disabled') throw new AuthError('ACCOUNT_DISABLED', 'account is disabled');
+    const lockedUntil = Math.max(user.locked_until ?? 0, this.guard.lockedUntil(user.id, ctx.ip ?? 'unknown', now) ?? 0);
+    if (lockedUntil > now) throw new AuthError('ACCOUNT_LOCKED', 'too many failed attempts, try again later', { retryAfterSec: Math.ceil((lockedUntil - now) / 1000) });
+    const result = this.#webauthn(user.id, ctx, () => WebAuthn.verifyAssertion({
+      clientDataJSON, authenticatorData, signature, publicKey: JSON.parse(passkey.public_key), alg: passkey.alg, rpId: rp.rpId, requireUv: mfaChallengeHash === null,
+    }), { passkeyId: passkey.id });
+    if (result.signCount <= passkey.sign_count && !(result.signCount === 0 && passkey.sign_count === 0)) {
+      this.events.record({ userId: user.id, type: 'passkey.counter_regressed', ip: ctx.ip, meta: { passkeyId: passkey.id, stored: passkey.sign_count, presented: result.signCount } }, now);
+      throw new AuthError('PASSKEY_INVALID', 'signature counter did not increase; the authenticator may have been cloned', { reason: 'counter' });
+    }
+    this.db.transaction(() => {
+      this.passkeys.used(passkey.id, result.signCount, result.backedUp, now);
+      if (mfaChallengeHash) this.mfa.deleteChallenge(mfaChallengeHash);
+      this.events.record({ userId: user.id, type: 'passkey.used', ip: ctx.ip, meta: { passkeyId: passkey.id, userVerified: result.userVerified } }, now);
+    });
+    return this.#startSession(user, ctx, null, { method, remember: mfaChallengeHash !== null && input.rememberDevice === true });
+  }
+
+  /** @param {string} userId @returns {PasskeyRow[]} */
+  listPasskeys(userId) {
+    this.#requireUser(userId);
+    return this.passkeys.forUser(userId);
+  }
+
+  /** Remove a passkey (the user's own request through the backend, or administration). The user is mailed. @param {string} userId @param {string} passkeyId @param {Ctx} ctx */
+  async removePasskey(userId, passkeyId, ctx) {
+    const user = this.#requireUser(userId);
+    const row = this.passkeys.byId(passkeyId);
+    if (!row || row.user_id !== userId) throw new AuthError('PASSKEY_NOT_FOUND', 'passkey not found');
+    const now = this.now();
+    this.db.transaction(() => {
+      this.passkeys.remove(userId, passkeyId);
+      this.events.record({ userId, type: 'passkey.removed', ip: ctx.ip, meta: { passkeyId } }, now);
+    });
+    await this.#notice(user, 'passkey_removed', ctx, row.name ? { name: row.name } : {});
+  }
+
+  #requireRp() {
+    const { rpId, rpOrigins } = this.options;
+    if (!rpId || !rpOrigins?.length) throw new AuthError('PASSKEY_UNAVAILABLE', 'passkeys are not configured on this server (RP_ID, RP_ORIGINS)');
+    return { rpId, rpOrigins };
+  }
+
+  /**
+   * Run a WebAuthn parse/verify step; a {@link WebAuthnError} is recorded as `passkey.failed` and
+   * becomes `400 PASSKEY_INVALID` with its reason. Signature failures are not guessable, so they do
+   * not count toward the lockout.
+   * @template T @param {string|null} userId @param {Ctx} ctx @param {() => T} fn @param {Record<string, unknown>} [meta] @returns {T}
+   */
+  #webauthn(userId, ctx, fn, meta = {}) {
+    try {
+      return fn();
+    } catch (err) {
+      if (!(err instanceof WebAuthnError)) throw err;
+      this.events.record({ userId, type: 'passkey.failed', ip: ctx.ip, meta: { ...meta, reason: err.reason } }, this.now());
+      throw new AuthError('PASSKEY_INVALID', err.message, { reason: err.reason });
+    }
+  }
+
+  /** @param {unknown} value @param {string} field */
+  static #b64(value, field) {
+    if (typeof value !== 'string' || !/^[A-Za-z0-9_-]+$/.test(value)) throw new AuthError('INVALID_ARGUMENT', `credential.response.${field} must be base64url`);
+    return Buffer.from(value, 'base64url');
   }
 
   // ---------------------------------------------------------------- administration
@@ -848,9 +1214,9 @@ export class AuthService {
     return this.mfaBox;
   }
 
-  /** @param {UserRow} user @param {'mfa_enabled'|'mfa_disabled'|'mfa_reset'} kind @param {Ctx} ctx */
-  async #notice(user, kind, ctx) {
-    try { await this.mailer.sendNotice({ to: user.email, name: user.name, kind, details: { ip: ctx.ip ?? '' } }); } catch (err) { this.log.error({ err, userId: user.id }, `${kind} notice failed`); }
+  /** @param {UserRow} user @param {import('./mailer.js').NoticeKind} kind @param {Ctx} ctx @param {Record<string, string>} [details] */
+  async #notice(user, kind, ctx, details = {}) {
+    try { await this.mailer.sendNotice({ to: user.email, name: user.name, kind, details: { ip: ctx.ip ?? '', ...details } }); } catch (err) { this.log.error({ err, userId: user.id }, `${kind} notice failed`); }
   }
 
   /** A wrong second factor outside sign-in counts toward the same per-user/address lockout as a wrong password. @param {UserRow} user @param {Ctx} ctx @param {string} type @param {number} now */

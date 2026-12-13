@@ -29,7 +29,7 @@ test('GET /v1/info reports service identity and capabilities', async () => {
   assert.equal(body.service, 'atc-auth');
   assert.equal(body.version, '1.0.0');
   assert.equal(body.apiVersion, 'v1');
-  assert.deepEqual(body.capabilities, ['jwks', 'email-verification', 'password-reset', 'refresh-tokens', 'mfa-totp', 'password-history']);
+  assert.deepEqual(body.capabilities, ['jwks', 'email-verification', 'password-reset', 'refresh-tokens', 'mfa-totp', 'password-history', 'user-search', 'force-password-change', 'mfa-remember-device', 'sliding-sessions', 'passkeys']);
   assert.equal(typeof body.schemaVersion, 'number');
   assert.equal(typeof body.serviceCore, 'string');
 });

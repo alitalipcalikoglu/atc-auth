@@ -16,6 +16,15 @@ authcurl "$AUTH/v1/users?limit=50"
 authcurl "$AUTH/v1/users?limit=50&cursor=<nextCursor>"
 ```
 
+## Search by name or e-mail
+
+```bash
+authcurl "$AUTH/v1/users?q=tali&limit=20"          # "Ali Talip", "talip.c@example.com", …
+authcurl "$AUTH/v1/users?q=%40example.org"          # everyone at example.org
+```
+
+`q` is at least three characters and matches a prefix or a substring of the name or the address, case-insensitively (`AYŞ` finds `Ayşe`), through a trigram index that triggers keep in step with renames, address changes and deletes. Paging is the same `nextCursor` as the plain list. A shorter `q` is `400 VALIDATION_FAILED`; `email=` (exact) wins when both are given.
+
 ## Rename or disable
 
 ```bash
@@ -63,4 +72,12 @@ authcurl "$AUTH/v1/users/usr_mgx1k2ab…/events?limit=20"
   "nextCursor": "811" }
 ```
 
-Older page: `?cursor=811` (opaque: pass `nextCursor` back as it is). Event types: `user.registered`, `email.verified`, `email.verification_resent`, `login.succeeded`, `login.failed`, `account.locked`, `session.refreshed`, `session.reuse_detected`, `session.revoked`, `sessions.revoked_all`, `logout`, `password.reset_requested`, `password.reset`, `password.changed`, `password.change_failed`, `account.disabled`, `account.enabled`, `account.deleted`. Events older than `EVENT_RETENTION_DAYS` (default 90) are purged hourly.
+Older page: `?cursor=811` (opaque: pass `nextCursor` back as it is). Event types: `user.registered`, `email.verified`, `email.verification_resent`, `login.succeeded` (meta `method`: `password`, `password+totp`, `password+recovery`, `password+device`, `password+passkey`, `passkey`), `login.failed`, `login.mfa_required`, `login.mfa_failed`, `login.mfa_skipped`, `login.new_device`, `login.password_change_required`, `account.locked`, `user.unlocked`, `session.refreshed`, `session.reuse_detected`, `session.revoked`, `sessions.revoked_all`, `logout`, `password.reset_requested`, `password.reset`, `password.changed`, `password.change_failed`, `password.change_required`, `password.change_waived`, `mfa.*`, `mfa.device_remembered`, `mfa.device_forgotten`, `mfa.devices_forgotten`, `passkey.added`, `passkey.used`, `passkey.removed`, `passkey.failed`, `passkey.counter_regressed`, `email.*`, `account.disabled`, `account.enabled`, `account.anonymized`, `account.deleted`.
+
+## Unlock an account (`admin` key)
+
+```bash
+authcurl -X POST $AUTH/v1/users/usr_mgx1k2ab…/unlock           # {"user":{…,"lockedUntil":null}}
+```
+
+Clears the account-wide counter and every per-address lock at once (the normal path is to wait out `LOGIN_LOCKOUT_MIN`). Recorded as `user.unlocked` with `meta.wasLocked`; forwarded to the audit service as `atc-auth.user.unlock`. A `readwrite` key gets `403 FORBIDDEN`. See [Forced password change and unlock](forced-password-change.md) for the matching "make them set a new password" action. Events older than `EVENT_RETENTION_DAYS` (default 90) are purged hourly.

@@ -59,6 +59,13 @@
  * @property {boolean} passwordBreachCheck
  * @property {string} passwordBreachUrl
  * @property {number} passwordBreachTimeoutMs
+ * @property {number} mfaRememberDays        How long "remember this device" skips the second factor; 0 = the option is off.
+ * @property {boolean} sessionSliding        Refresh renews the session's expiry (up to `sessionMaxLifetimeMs`) instead of keeping the one set at sign-in.
+ * @property {number} sessionMaxLifetimeMs   Absolute cap of a sliding session, counted from sign-in.
+ * @property {string|null} rpId              WebAuthn relying-party id (a registrable domain); null = passkeys unavailable.
+ * @property {string[]} rpOrigins            Browser origins allowed to make passkey ceremonies.
+ * @property {boolean} passkeyPasswordless    A passkey with user verification may sign in on its own.
+ * @property {number} passkeyChallengeTtlSec
  */
 
 /** @typedef {import('./config.js').Config} Config */
@@ -75,10 +82,41 @@
  * @property {number|null} email_verified_at
  * @property {number} failed_logins
  * @property {number|null} locked_until
+ * @property {number} must_change_password  1 when the next sign-in must set a new password first.
  * @property {number} password_changed_at
  * @property {number} created_at
  * @property {number} updated_at
  * @property {number|null} mfa_enabled_at  From `user_mfa`; null while MFA is off or only being set up.
+ * @property {number} passkey_count  From `passkeys`.
+ */
+
+/**
+ * A browser remembered after a successful second factor; `token_hash` is what the client presents.
+ * @typedef {object} DeviceRow
+ * @property {string} id
+ * @property {string} user_id
+ * @property {string} token_hash
+ * @property {string|null} ip
+ * @property {string|null} user_agent
+ * @property {number} created_at
+ * @property {number} last_used_at
+ * @property {number} expires_at
+ */
+
+/**
+ * A WebAuthn credential.
+ * @typedef {object} PasskeyRow
+ * @property {string} id
+ * @property {string} user_id
+ * @property {string} credential_id  base64url.
+ * @property {string} public_key     JWK as JSON.
+ * @property {number} alg            COSE algorithm: -7 ES256, -257 RS256.
+ * @property {number} sign_count
+ * @property {string} transports     JSON array of strings.
+ * @property {string|null} name
+ * @property {number} backed_up
+ * @property {number} created_at
+ * @property {number|null} last_used_at
  */
 
 /**
@@ -96,14 +134,14 @@
  * @property {string|null} user_agent
  */
 
-/** @typedef {'verify_email'|'reset_password'|'change_email'} TokenPurpose */
+/** @typedef {'verify_email'|'reset_password'|'change_email'|'change_password'} TokenPurpose */
 
 /**
  * @typedef {object} ActionTokenRow
  * @property {string} token_hash
  * @property {string} user_id
  * @property {TokenPurpose} purpose
- * @property {string|null} payload  change_email: the new address.
+ * @property {string|null} payload  change_email: the new address; change_password: none.
  * @property {number} expires_at
  * @property {number|null} used_at
  * @property {number} created_at

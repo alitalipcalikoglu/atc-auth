@@ -44,10 +44,19 @@ export class ApiKeyAuth {
   }
 
   /**
+   * Whether the presented key satisfies `need` under the platform lattice (`admin` satisfies everything).
+   * @param {import('fastify').FastifyRequest} request @param {'read'|'write'|'admin'} need
+   */
+  static hasRole(request, need) {
+    const role = /** @type {{ apiKeyRole?: string }} */ (request).apiKeyRole ?? 'readwrite';
+    return need === 'admin' ? role === 'admin' : CoreApiKeyAuth.GRANTS[need]?.includes(role) ?? false;
+  }
+
+  /**
    * Route-level role guard, registered as `preValidation` so a key without the role gets 403 before
    * the body is validated. The platform lattice (core `ApiKeyAuth.GRANTS`): `write`/`readwrite`/`admin`
-   * satisfy `need: 'write'`; `read`/`readwrite`/`admin` satisfy `need: 'read'`.
-   * @param {'read'|'write'} need
+   * satisfy `need: 'write'`; `read`/`readwrite`/`admin` satisfy `need: 'read'`; only `admin` satisfies `need: 'admin'`.
+   * @param {'read'|'write'|'admin'} need
    */
   static require(need) {
     return CoreApiKeyAuth.require(need, {

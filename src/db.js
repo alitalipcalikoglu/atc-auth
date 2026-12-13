@@ -140,6 +140,84 @@ export class Database extends CoreDatabase {
       at       INTEGER NOT NULL
     );
     CREATE INDEX password_history_user ON password_history (user_id, at DESC);
+        `,
+    `
+    -- Administration and stronger sign-in (v1.37): a forced password change, an unlock that is
+    -- audited, name/e-mail search, "remember this device" after MFA, and passkeys (WebAuthn).
+    ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0;
+
+    -- Search: a trigram FTS5 index over name and e-mail, kept in step by triggers. Case-insensitive
+    -- prefix and substring queries of three characters or more hit the index; shorter queries are
+    -- refused by the API. Deletes find the old row through its own e-mail trigrams so an UNINDEXED
+    -- user_id never costs a scan.
+    CREATE VIRTUAL TABLE users_fts USING fts5(user_id UNINDEXED, text, tokenize = 'trigram');
+    INSERT INTO users_fts (user_id, text) SELECT id, COALESCE(name, '') || ' ' || email FROM users;
+    CREATE TRIGGER users_fts_insert AFTER INSERT ON users BEGIN
+      INSERT INTO users_fts (user_id, text) VALUES (new.id, COALESCE(new.name, '') || ' ' || new.email);
+    END;
+    CREATE TRIGGER users_fts_update AFTER UPDATE OF name, email ON users BEGIN
+      DELETE FROM users_fts WHERE users_fts MATCH '"' || REPLACE(old.email, '"', '""') || '"' AND user_id = old.id;
+      INSERT INTO users_fts (user_id, text) VALUES (new.id, COALESCE(new.name, '') || ' ' || new.email);
+    END;
+    CREATE TRIGGER users_fts_delete AFTER DELETE ON users BEGIN
+      DELETE FROM users_fts WHERE users_fts MATCH '"' || REPLACE(old.email, '"', '""') || '"' AND user_id = old.id;
+    END;
+
+    -- A forced change hands the user a short-lived token at sign-in; the token table's purpose
+    -- check is widened for it (the table is rebuilt because SQLite cannot alter a CHECK).
+    CREATE TABLE action_tokens_v3 (
+      token_hash  TEXT PRIMARY KEY,
+      user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      purpose     TEXT NOT NULL CHECK (purpose IN ('verify_email', 'reset_password', 'change_email', 'change_password')),
+      payload     TEXT,
+      expires_at  INTEGER NOT NULL,
+      used_at     INTEGER,
+      created_at  INTEGER NOT NULL
+    );
+    INSERT INTO action_tokens_v3 SELECT token_hash, user_id, purpose, payload, expires_at, used_at, created_at FROM action_tokens;
+    DROP TABLE action_tokens;
+    ALTER TABLE action_tokens_v3 RENAME TO action_tokens;
+    CREATE INDEX action_tokens_user ON action_tokens (user_id, purpose);
+    CREATE INDEX action_tokens_expiry ON action_tokens (expires_at);
+
+    -- "Remember this device": a long-lived token (hashed) that lets a browser skip the second factor.
+    CREATE TABLE mfa_devices (
+      id            TEXT PRIMARY KEY,
+      user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      token_hash    TEXT NOT NULL UNIQUE,
+      ip            TEXT,
+      user_agent    TEXT,
+      created_at    INTEGER NOT NULL,
+      last_used_at  INTEGER NOT NULL,
+      expires_at    INTEGER NOT NULL
+    );
+    CREATE INDEX mfa_devices_user ON mfa_devices (user_id, created_at DESC);
+    CREATE INDEX mfa_devices_expiry ON mfa_devices (expires_at);
+
+    -- Passkeys: the credential's COSE key as a JWK, its id, the authenticator's signature counter,
+    -- and the one-time challenges handed out for registration and sign-in.
+    CREATE TABLE passkeys (
+      id             TEXT PRIMARY KEY,
+      user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      credential_id  TEXT NOT NULL UNIQUE,
+      public_key     TEXT NOT NULL,
+      alg            INTEGER NOT NULL,
+      sign_count     INTEGER NOT NULL DEFAULT 0,
+      transports     TEXT NOT NULL DEFAULT '[]',
+      name           TEXT,
+      backed_up      INTEGER NOT NULL DEFAULT 0,
+      created_at     INTEGER NOT NULL,
+      last_used_at   INTEGER
+    );
+    CREATE INDEX passkeys_user ON passkeys (user_id, created_at DESC);
+    CREATE TABLE passkey_challenges (
+      challenge_hash  TEXT PRIMARY KEY,
+      user_id         TEXT REFERENCES users(id) ON DELETE CASCADE,
+      kind            TEXT NOT NULL CHECK (kind IN ('register', 'signin')),
+      expires_at      INTEGER NOT NULL,
+      created_at      INTEGER NOT NULL
+    );
+    CREATE INDEX passkey_challenges_expiry ON passkey_challenges (expires_at);
     `,
   ];
 }
