@@ -113,13 +113,15 @@ export class Application {
     this.app = app;
     service.log = app.log.child({ component: 'atc-auth' });
     this.maintenance = new Maintenance({ sessions: this.sessions, tokens: this.tokens, events: this.events, guard: this.guard, mfa, log: app.log.child({ component: 'maintenance' }), options: { eventRetentionDays: config.eventRetentionDays } });
+    // Order and budget: core README "Shutdown order"; forceExitMs is derived in Config, kill_timeout in ecosystem.config.cjs exceeds it.
     const { shutdown } = Lifecycle.install({
-      forceExitMs: 30_000,
+      forceExitMs: config.forceExitMs,
       log: app.log,
       steps: [
         () => this.maintenance?.stop(),
         () => this.app?.close(),
         () => this.publisher.close(),
+        async () => { const left = await this.audit.drain({ timeoutMs: config.auditDrainMs }); if (left.pending) app.log.warn(left, 'audit backlog not delivered within AUDIT_DRAIN_MS; it stays in the outbox for the next start'); },
         () => this.audit.close(),
         () => this.db.close(),
       ],

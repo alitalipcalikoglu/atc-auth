@@ -9,6 +9,8 @@ export { ConfigError };
 /** Validated service configuration. Build with {@link Config.fromEnv}. */
 export class Config {
   static MIN_SECRET_LENGTH = 32;
+  /** Room for the close calls (server, publisher, database) after the longest operation and the audit drain. */
+  static SHUTDOWN_MARGIN_MS = 5_000;
 
   /** @param {import('./types.js').ConfigValues} v */
   constructor(v) {
@@ -44,6 +46,7 @@ export class Config {
     this.notifyUrl = v.notifyUrl;
     this.notifyApiKey = v.notifyApiKey;
     this.notifyTimeoutMs = v.notifyTimeoutMs;
+    this.auditDrainMs = v.auditDrainMs;
     this.appName = v.appName;
     this.emailLocale = v.emailLocale;
     this.verifyUrlTemplate = v.verifyUrlTemplate;
@@ -58,6 +61,15 @@ export class Config {
     this.passwordBreachUrl = v.passwordBreachUrl;
     this.passwordBreachTimeoutMs = v.passwordBreachTimeoutMs;
     Object.freeze(this);
+  }
+
+  /**
+   * Force-exit budget of a graceful shutdown: the longest in-flight request (a sign-up that mails
+   * through atc-notify and checks the password against the breach list) plus the audit drain budget
+   * plus a margin for the close calls. PM2's `kill_timeout` in `ecosystem.config.cjs` must exceed it.
+   */
+  get forceExitMs() {
+    return this.notifyTimeoutMs + this.passwordBreachTimeoutMs + this.auditDrainMs + Config.SHUTDOWN_MARGIN_MS;
   }
 
   /**
@@ -115,6 +127,7 @@ export class Config {
       notifyUrl,
       notifyApiKey,
       notifyTimeoutMs: r.integer('NOTIFY_TIMEOUT_MS', 5_000, { min: 500, max: 60_000 }),
+      auditDrainMs: r.duration('AUDIT_DRAIN_MS', 5_000, { min: 0, max: 60_000 }),
       appName: r.required('APP_NAME'),
       emailLocale,
       verifyUrlTemplate: Config.#urlTemplate(r.required('VERIFY_URL_TEMPLATE'), 'VERIFY_URL_TEMPLATE'),

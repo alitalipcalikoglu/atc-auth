@@ -46,11 +46,15 @@ database with data is snapshotted (`<path>.pre-v<n>-<timestamp>`) before the fir
 
 ## Graceful shutdown
 
-SIGTERM/SIGINT → stop the hourly maintenance purge → `app.close()` → stop the outbox drain loop and
-attempt one last drain → close the database → exit. Unlike a buffered forwarder, a drain that fails
-or times out here loses nothing — every undelivered event is already durable in `outbox` and is
-picked up again by the next process's drain loop on start. Force-exit 30 s; PM2 `kill_timeout`
-35 000 ms.
+SIGTERM/SIGINT → stop the hourly maintenance purge → `app.close()` → close the event publisher →
+`audit.drain({ timeoutMs: AUDIT_DRAIN_MS })` (keeps delivering the outbox with backoff until it is empty
+or the budget is spent) → `audit.close()` (one last request per pending batch, no backoff) → close the
+database → exit 0. Unlike a buffered forwarder, a drain that fails or times out here loses nothing —
+every undelivered event is already durable in `outbox` and is picked up again by the next process's
+drain loop on start. The force-exit budget is derived, not fixed: `Config.forceExitMs` =
+`NOTIFY_TIMEOUT_MS` (5 000) + `PASSWORD_BREACH_TIMEOUT_MS` (2 000) + `AUDIT_DRAIN_MS` (5 000) + 5 000 margin
+= 17 000 ms by default; PM2 `kill_timeout` is 20 000 ms and must stay above it (`test/shutdown.test.js`
+checks the default). An unhandled rejection runs the same steps and exits 1.
 
 ## Resource limits
 

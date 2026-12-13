@@ -120,6 +120,8 @@ All settings come from environment variables and are validated at startup. See [
 
 Required: `AUTH_API_KEYS`, `JWT_PRIVATE_KEY_PATH`, `JWT_ISSUER`, `JWT_AUDIENCE`, `NOTIFY_URL`, `NOTIFY_API_KEY`, `APP_NAME`, `VERIFY_URL_TEMPLATE`, `RESET_URL_TEMPLATE`.
 
+Shutdown budget: `AUDIT_DRAIN_MS` (default `5000`; `30s` and the other duration forms are accepted) is how long the audit backlog may keep being delivered after SIGTERM. `Config.forceExitMs` = `NOTIFY_TIMEOUT_MS` + `PASSWORD_BREACH_TIMEOUT_MS` + `AUDIT_DRAIN_MS` + 5 000 (17 000 ms by default); PM2's `kill_timeout` in `ecosystem.config.cjs` is 20 000 ms and must stay above it when you raise those variables. See [docs/READINESS.md](docs/READINESS.md).
+
 Key rotation: run `npm run keygen -- keys/jwt-2027`, point `JWT_PRIVATE_KEY_PATH` at the new private key and `JWT_PREVIOUS_PUBLIC_KEY_PATH` at the old public key, restart. Tokens signed by the old key stay valid until they expire; JWKS publishes both. Remove the previous key after `ACCESS_TOKEN_TTL_SEC` has passed.
 
 ## Security notes
@@ -159,7 +161,7 @@ Class-based; dependencies are injected through constructors, `src/application.js
 
 ## Events
 
-With `WEBHOOK_OUT_URL` set, the service publishes `auth.user.created`, `auth.user.disabled`, `auth.user.enabled`, `auth.user.anonymized` and `auth.user.deleted` with the user id only (no e-mail address). Best effort; see [examples/events.md](examples/events.md).
+With `WEBHOOK_OUT_URL` set, the service publishes `auth.user.created`, `auth.user.disabled`, `auth.user.enabled`, `auth.user.anonymized` and `auth.user.deleted` with the user id only (no e-mail address). Best effort: unlike the audit trail, events wait in memory (at most 500; the oldest is dropped when full) and a crash before delivery loses them, which `events_publish_total{outcome="dropped"}` counts. See [examples/events.md](examples/events.md).
 
 ## Audit events
 

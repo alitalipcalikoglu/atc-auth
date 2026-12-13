@@ -46,6 +46,7 @@
  * @property {string} notifyUrl
  * @property {string} notifyApiKey
  * @property {number} notifyTimeoutMs
+ * @property {number} auditDrainMs  Budget for delivering the audit backlog at shutdown (`AUDIT_DRAIN_MS`).
  * @property {string} appName
  * @property {'tr'|'en'} emailLocale
  * @property {string} verifyUrlTemplate     Contains `{token}`.
