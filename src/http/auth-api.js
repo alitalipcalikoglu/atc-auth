@@ -156,12 +156,24 @@ export class AuthApi {
 
   /** @param {FastifyInstance} api */
   async #registerV1(api) {
-    api.addHook('onRequest', this.auth.hook);
+    // The limiter runs before authentication so refused keys count too: a valid key is bucketed by
+    // its id (resolved here the same constant-time way the hook does), anything else by address.
     await api.register(rateLimit, {
       max: this.config.rateLimitMax,
       timeWindow: '1 minute',
-      keyGenerator: (request) => request.apiKeyId,
+      keyGenerator: (request) => {
+        const header = request.headers.authorization ?? '';
+        const secret = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+        return (secret && this.auth.identify(secret)) || `ip:${request.ip}`;
+      },
       errorResponseBuilder: (_request, context) => Object.assign(new Error(`rate limit exceeded, retry in ${context.after}`), { statusCode: 429, code: 'RATE_LIMITED' }),
+    });
+    // The limiter attaches itself per route (an `onRoute` hook), and route-level hooks run after
+    // instance-level ones; the key check is attached the same way, after it, so a refused key has
+    // already been counted by the time it is answered with 401.
+    api.addHook('onRoute', (route) => {
+      const own = route.onRequest;
+      route.onRequest = [...(Array.isArray(own) ? own : own ? [own] : []), this.auth.hook];
     });
     const s = this.service;
     const ctx = AuthApi.ctx;
@@ -195,11 +207,8 @@ export class AuthApi {
 
     api.patch('/users/:id', { schema: { params: Schemas.idParams, body: Schemas.patchUser }, preHandler: ApiKeyAuth.require('write') }, async (request) => {
       const { id } = /** @type {{ id: string }} */ (request.params);
-      const { email, ...rest } = /** @type {{ email?: string, name?: string|null, status?: 'active'|'disabled' }} */ (request.body);
-      let user = Object.keys(rest).length ? s.updateUser(id, rest, ctx(request)) : this.users.byId(id);
-      if (email !== undefined) user = await s.adminSetEmail(id, email, ctx(request));
-      if (!user) throw new AuthError('USER_NOT_FOUND', 'user not found');
-      return { user: Views.user(user) };
+      const body = /** @type {{ email?: string, name?: string|null, status?: 'active'|'disabled' }} */ (request.body);
+      return { user: Views.user(await s.adminPatch(id, body, ctx(request))) };
     });
 
     api.get('/users/:id/export', { schema: { params: Schemas.idParams } }, async (request) => s.exportUser(/** @type {{ id: string }} */ (request.params).id));

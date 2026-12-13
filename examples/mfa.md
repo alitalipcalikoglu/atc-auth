@@ -50,7 +50,7 @@ What to expect:
 
 - Each TOTP code is accepted once; the previous and next 30-second step are accepted for clock drift.
 - A challenge lives `MFA_CHALLENGE_TTL_SEC` (default 300) and allows five codes; after that `401 INVALID_TOKEN`, start again with the password.
-- Wrong codes count toward the same per-address lockout as wrong passwords (`423 ACCOUNT_LOCKED` with `Retry-After`).
+- Wrong codes count toward the same per-address lockout as wrong passwords (`423 ACCOUNT_LOCKED` with `Retry-After`). A correct password does not reset the count: only a completed sign-in does, so `LOGIN_MAX_FAILURES` (default 10) bounds code guesses across challenges — a new password step replaces the open challenge rather than adding five more tries. Wrong codes on disable and on new recovery codes count the same way.
 
 ## New recovery codes, turning off
 

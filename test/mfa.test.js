@@ -12,11 +12,14 @@ const ctx = at('203.0.113.5');
 async function enrolled(/** @type {Record<string, string>} */ env = {}) {
   const t = await testAuthService({ LOGIN_REQUIRES_VERIFIED_EMAIL: 'false', ...env });
   const { user } = await t.service.register({ email: 'm@example.com', password: GOOD_PASSWORD }, ctx);
-  await assert.rejects(t.service.mfaSetup(user.id, 'wrong wrong wrong', ctx), code('INVALID_CREDENTIALS'), 'an access token alone cannot start enrolment');
+  // Wrong attempts come from another address: they count toward its lockout and are never cleared
+  // by a later correct password, so they must not spend the main address's allowance.
+  const bad = at('203.0.113.99');
+  await assert.rejects(t.service.mfaSetup(user.id, 'wrong wrong wrong', bad), code('INVALID_CREDENTIALS'), 'an access token alone cannot start enrolment');
   const { secret, otpauthUrl } = await t.service.mfaSetup(user.id, GOOD_PASSWORD, ctx);
   assert.match(otpauthUrl, /^otpauth:\/\/totp\/Shop%3Am%40example\.com\?secret=/);
-  await assert.rejects(t.service.mfaEnable(user.id, { password: 'wrong wrong wrong', code: '000000' }, ctx), code('INVALID_CREDENTIALS'));
-  await assert.rejects(t.service.mfaEnable(user.id, { password: GOOD_PASSWORD, code: '000000' }, ctx), code('INVALID_MFA_CODE'));
+  await assert.rejects(t.service.mfaEnable(user.id, { password: 'wrong wrong wrong', code: '000000' }, bad), code('INVALID_CREDENTIALS'));
+  await assert.rejects(t.service.mfaEnable(user.id, { password: GOOD_PASSWORD, code: '000000' }, bad), code('INVALID_MFA_CODE'));
   const totp = (/** @type {number} */ offsetSec = 0) => Totp.code(secret, Math.floor((t.clock.now / 1000 + offsetSec) / 30));
   const recovery = await t.service.mfaEnable(user.id, { password: GOOD_PASSWORD, code: totp() }, ctx);
   t.clock.now += 30_000; // the enrolment code's step is used up
@@ -124,4 +127,40 @@ test('breach check: k-anonymity range lookup, a hit is refused, an outage lets t
   assert.equal(await down.count(GOOD_PASSWORD), null);
   const t2 = await testAuthService({}, undefined, { breach: down });
   assert.ok((await t2.service.register({ email: 'c@example.com', password: GOOD_PASSWORD }, ctx)).user.id);
+});
+
+test('MFA: a correct password does not reset the counters, so codes cannot be guessed five at a time (default config)', async () => {
+  const { t, totp } = await enrolled();
+  const ip = '198.51.100.40';
+  let failures = 0;
+  for (let round = 0; round < 3; round += 1) {
+    const challenge = await passwordStep(t, ip);
+    for (let i = 0; i < 5 && failures < 10; i += 1) {
+      await assert.rejects(t.service.loginMfa({ mfaToken: challenge, code: '111111' }, at(ip)), code('INVALID_MFA_CODE'));
+      failures += 1;
+    }
+    if (failures >= 10) break;
+  }
+  assert.equal(failures, 10, 'LOGIN_MAX_FAILURES (10) wrong codes were spread over two challenges');
+  await assert.rejects(t.service.login({ email: 'm@example.com', password: GOOD_PASSWORD }, at(ip)), code('ACCOUNT_LOCKED'), 'the password step is locked too');
+  const elsewhere = await passwordStep(t, '198.51.100.41');
+  await assert.rejects(t.service.loginMfa({ mfaToken: elsewhere, code: totp() }, at(ip)), code('ACCOUNT_LOCKED'), 'a right code from the locked address is refused');
+  const ok = await t.service.loginMfa({ mfaToken: elsewhere, code: totp() }, at('198.51.100.41'));
+  assert.ok(ok.tokens.accessToken, 'another address is not affected');
+  assert.equal(t.guard.lockedUntil(ok.user.id, '198.51.100.41', t.clock.now), null, 'a completed sign-in clears that address');
+});
+
+test('MFA: a new password step replaces the open challenge instead of granting five more tries', async () => {
+  const { t, totp } = await enrolled();
+  const first = await passwordStep(t);
+  const second = await passwordStep(t);
+  await assert.rejects(t.service.loginMfa({ mfaToken: first, code: totp() }, ctx), code('INVALID_TOKEN'));
+  assert.ok((await t.service.loginMfa({ mfaToken: second, code: totp() }, ctx)).tokens.accessToken);
+});
+
+test('MFA: wrong codes on disable count toward the lockout like every other second-factor failure', async () => {
+  const { t, user, totp } = await enrolled({ LOGIN_MAX_FAILURES: '3' });
+  for (let i = 0; i < 3; i += 1) await assert.rejects(t.service.mfaDisable(user.id, { password: GOOD_PASSWORD, code: '123456' }, ctx), code('INVALID_MFA_CODE'));
+  await assert.rejects(t.service.mfaDisable(user.id, { password: GOOD_PASSWORD, code: totp() }, ctx), code('ACCOUNT_LOCKED'));
+  assert.equal(t.users.byId(user.id)?.mfa_enabled_at !== null, true);
 });

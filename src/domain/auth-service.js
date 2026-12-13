@@ -116,11 +116,11 @@ export class AuthService {
     const passwordHash = await this.hasher.hash(input.password);
     if (this.users.byEmail(email)) throw new AuthError('EMAIL_TAKEN', 'an account with this email already exists'); // raced during hashing
     const now = this.now();
-    const user = this.db.transaction(() => {
+    const user = AuthService.#emailUnique(() => this.db.transaction(() => {
       const u = this.users.create({ email, name: input.name ?? null, passwordHash }, now);
       this.events.record({ userId: u.id, type: 'user.registered', ip: ctx.ip }, now);
       return u;
-    });
+    }));
     this.publisher.publish('auth.user.created', { id: user.id });
     const verificationEmailSent = await this.#sendVerification(user);
     return { user, verificationEmailSent };
@@ -172,7 +172,6 @@ export class AuthService {
     const found = this.users.byEmail(input.email);
     // Hash even when the user is missing so response time does not reveal existence.
     const user = await this.#verifyCredentials(found, input.password, ctx);
-    const addr = ctx.ip ?? 'unknown';
     if (user.status === 'disabled') {
       this.events.record({ userId: user.id, type: 'login.failed', ip: ctx.ip, meta: { reason: 'disabled' } }, now);
       throw new AuthError('ACCOUNT_DISABLED', 'account is disabled');
@@ -243,6 +242,9 @@ export class AuthService {
     const now = this.now();
     const device = createHash('sha256').update(ctx.userAgent ?? '').digest('hex').slice(0, 24);
     const { session, refreshToken, newDevice } = this.db.transaction(() => {
+      // The only place failure counters are cleared: every factor the account requires has passed.
+      this.users.recordLoginSuccess(user.id, now);
+      this.guard.clear(user.id, ctx.ip ?? 'unknown');
       if (rehash) this.users.setPassword(user.id, rehash, now);
       const created = this.sessions.create({ userId: user.id, ttlMs: this.options.refreshTtlMs, ip: ctx.ip, userAgent: ctx.userAgent }, now);
       this.events.record({ userId: user.id, type: 'login.succeeded', ip: ctx.ip, meta: { sessionId: created.session.id } }, now);
@@ -412,6 +414,10 @@ export class AuthService {
     const peek = this.tokens.peek(input.token, 'reset_password', this.now());
     if (!peek) throw new AuthError('INVALID_TOKEN', 'reset link is invalid or expired');
     const user = this.#requireUser(peek.user_id);
+    if (user.status === 'disabled') {
+      this.events.record({ userId: user.id, type: 'password.reset_failed', ip: ctx.ip, meta: { reason: 'disabled' } }, this.now());
+      throw new AuthError('ACCOUNT_DISABLED', 'account is disabled');
+    }
     await this.#assertNewPassword(input.password, { email: user.email, user });
     const hash = await this.hasher.hash(input.password);
     const now = this.now();
@@ -489,12 +495,12 @@ export class AuthService {
     const next = peek.payload;
     if (this.users.byEmail(next)) throw new AuthError('EMAIL_TAKEN', 'an account with this email already exists');
     const previous = user.email;
-    this.db.transaction(() => {
+    AuthService.#emailUnique(() => this.db.transaction(() => {
       if (!this.tokens.consume(token, 'change_email', now)) throw new AuthError('INVALID_TOKEN', 'confirmation link is invalid or expired');
       this.users.setEmail(user.id, next, now, now);
       this.tokens.invalidate(user.id, 'verify_email', now); // a pending verification of the old address no longer applies
       this.events.record({ userId: user.id, type: 'email.changed', ip: ctx.ip }, now);
-    });
+    }));
     try { await this.mailer.sendNotice({ to: previous, name: user.name, kind: 'email_changed', details: { ip: ctx.ip ?? '' } }); } catch (err) { this.log.error({ err, userId: user.id }, 'email change notice failed'); }
     return this.#requireUser(user.id);
   }
@@ -509,12 +515,57 @@ export class AuthService {
     if (next === user.email) return user;
     if (this.users.byEmail(next)) throw new AuthError('EMAIL_TAKEN', 'an account with this email already exists');
     const now = this.now();
-    this.db.transaction(() => {
+    AuthService.#emailUnique(() => this.db.transaction(() => {
       this.users.setEmail(userId, next, null, now);
       this.events.record({ userId, type: 'email.changed', ip: ctx.ip, meta: { by: 'admin' } }, now);
-    });
+    }));
     await this.#sendVerification(this.#requireUser(userId));
     return this.#requireUser(userId);
+  }
+
+  /**
+   * One administrative PATCH: name, status and e-mail change together or not at all (an `EMAIL_TAKEN`
+   * on the address leaves name and status untouched). Side effects (lifecycle event, verification
+   * mail) follow the commit.
+   * @param {string} userId @param {{ name?: string|null, status?: 'active'|'disabled', email?: string }} patch @param {Ctx} ctx
+   * @returns {Promise<UserRow>}
+   */
+  async adminPatch(userId, patch, ctx) {
+    const user = this.#requireUser(userId);
+    const now = this.now();
+    const next = patch.email !== undefined ? UserStore.normalizeEmail(patch.email) : undefined;
+    const emailChanged = next !== undefined && next !== user.email;
+    if (emailChanged && this.users.byEmail(next)) throw new AuthError('EMAIL_TAKEN', 'an account with this email already exists');
+    const statusChanged = patch.status !== undefined && patch.status !== user.status;
+    AuthService.#emailUnique(() => this.db.transaction(() => {
+      if (patch.name !== undefined) this.users.setName(userId, patch.name, now);
+      if (statusChanged && patch.status) {
+        this.users.setStatus(userId, patch.status, now);
+        if (patch.status === 'disabled') this.sessions.revokeAllForUser(userId, now);
+        this.events.record({ userId, type: patch.status === 'disabled' ? 'account.disabled' : 'account.enabled', ip: ctx.ip }, now);
+      }
+      if (emailChanged) {
+        this.users.setEmail(userId, next, null, now);
+        this.events.record({ userId, type: 'email.changed', ip: ctx.ip, meta: { by: 'admin' } }, now);
+      }
+    }));
+    if (statusChanged) this.publisher.publish(patch.status === 'disabled' ? 'auth.user.disabled' : 'auth.user.enabled', { id: userId });
+    if (emailChanged) await this.#sendVerification(this.#requireUser(userId));
+    return this.#requireUser(userId);
+  }
+
+  /**
+   * Run a write that may hit `users.email`'s UNIQUE index when two requests race past the `byEmail`
+   * check; the constraint error becomes the same `409 EMAIL_TAKEN` the check would have given.
+   * @template T @param {() => T} fn @returns {T}
+   */
+  static #emailUnique(fn) {
+    try {
+      return fn();
+    } catch (err) {
+      if (err instanceof Error && /UNIQUE constraint failed: users\.email/.test(err.message)) throw new AuthError('EMAIL_TAKEN', 'an account with this email already exists');
+      throw err;
+    }
   }
 
   // ---------------------------------------------------------------- personal data
@@ -530,8 +581,22 @@ export class AuthService {
       exportedAt: new Date(this.now()).toISOString(),
       user: { id: user.id, email: user.email, name: user.name, status: user.status, emailVerifiedAt: iso(user.email_verified_at), passwordChangedAt: iso(user.password_changed_at), createdAt: iso(user.created_at), updatedAt: iso(user.updated_at), mfaEnabled: user.mfa_enabled_at !== null, mfaEnabledAt: iso(user.mfa_enabled_at) },
       sessions: this.sessions.activeForUser(userId, this.now()).map((x) => ({ id: x.id, ip: x.ip, userAgent: x.user_agent, createdAt: iso(x.created_at), lastUsedAt: iso(x.last_used_at), expiresAt: iso(x.expires_at) })),
-      events: this.events.forUser(userId, { limit: 1_000 }).map((e) => ({ type: e.type, ip: e.ip, meta: e.meta ? JSON.parse(e.meta) : null, at: iso(e.at) })),
+      events: this.#allEvents(userId).map((e) => ({ type: e.type, ip: e.ip, meta: e.meta ? JSON.parse(e.meta) : null, at: iso(e.at) })),
     };
+  }
+
+  /** Every stored event of a user, newest first, paged so a long history is complete, not capped. @param {string} userId */
+  #allEvents(userId) {
+    /** @type {import('../store/event-store.js').EventRow[]} */
+    const out = [];
+    let beforeId = Number.MAX_SAFE_INTEGER;
+    for (;;) {
+      const page = this.events.forUser(userId, { limit: 1_000, beforeId });
+      out.push(...page);
+      const last = page.at(-1);
+      if (page.length < 1_000 || !last) return out;
+      beforeId = last.id;
+    }
   }
 
   /**
@@ -615,7 +680,7 @@ export class AuthService {
     if (user.mfa_enabled_at === null) throw new AuthError('MFA_NOT_ENABLED', 'MFA is not on');
     const now = this.now();
     if (!this.#checkSecondFactor(userId, input.code, now)) {
-      this.events.record({ userId, type: 'mfa.disable_failed', ip: ctx.ip, meta: { reason: 'bad_code' } }, now);
+      this.#failSecondFactor(user, ctx, 'mfa.disable_failed', now);
       throw new AuthError('INVALID_MFA_CODE', 'the code is not valid');
     }
     this.db.transaction(() => {
@@ -798,8 +863,10 @@ export class AuthService {
   /**
    * The one place a password is checked (sign-in, email change, password change): constant work for
    * unknown accounts, lockout per account and client address (with the account-wide backstop), every
-   * failure counted and recorded, a success clears the counters. Throws `ACCOUNT_LOCKED` while locked,
-   * `INVALID_CREDENTIALS` otherwise; never reveals which part was wrong.
+   * failure counted and recorded. A success here clears nothing: the counters are reset only when a
+   * sign-in completes (`#startSession`), so a second factor cannot be guessed five codes at a time
+   * behind a known password. Throws `ACCOUNT_LOCKED` while locked, `INVALID_CREDENTIALS` otherwise;
+   * never reveals which part was wrong.
    * @param {UserRow|undefined} user
    * @param {string} password
    * @param {Ctx} ctx
@@ -809,17 +876,19 @@ export class AuthService {
   async #verifyCredentials(user, password, ctx, { failedEvent = 'login.failed' } = {}) {
     const now = this.now();
     const addr = ctx.ip ?? 'unknown';
-    const ok = user ? await this.hasher.verify(password, user.password_hash) : await this.#burnHash(password);
     if (!user) {
+      await this.#burnHash(password);
       this.events.record({ type: failedEvent, ip: ctx.ip, meta: { reason: 'unknown_email' } }, now);
       throw new AuthError('INVALID_CREDENTIALS', 'email or password is incorrect');
     }
+    // Locks are checked before the hash: a locked account must not be a free scrypt amplifier.
     const addressLock = this.guard.lockedUntil(user.id, addr, now);
     const lockedUntil = Math.max(user.locked_until !== null && user.locked_until > now ? user.locked_until : 0, addressLock ?? 0);
     if (lockedUntil > now) {
       this.events.record({ userId: user.id, type: failedEvent, ip: ctx.ip, meta: { reason: 'locked' } }, now);
       throw new AuthError('ACCOUNT_LOCKED', 'too many failed attempts, try again later', { retryAfterSec: Math.ceil((lockedUntil - now) / 1000) });
     }
+    const ok = await this.hasher.verify(password, user.password_hash);
     if (!ok) {
       this.db.transaction(() => {
         const pair = this.guard.fail(user.id, addr, { maxFailures: this.options.loginMaxFailures, lockoutMs: this.options.lockoutMs }, now);
@@ -830,8 +899,6 @@ export class AuthService {
       });
       throw new AuthError('INVALID_CREDENTIALS', 'email or password is incorrect');
     }
-    this.users.recordLoginSuccess(user.id, now);
-    this.guard.clear(user.id, addr);
     return user;
   }
 

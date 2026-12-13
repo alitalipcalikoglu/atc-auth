@@ -23,6 +23,7 @@ Every event stored in the per-user security log (`GET /v1/users/:id/events`) is 
 | `atc-auth.session.revoked`, `atc-auth.sessions.revoked_all` | Admin or user revocation | success |
 | `atc-auth.password.reset_requested`, `atc-auth.password.reset`, `atc-auth.password.changed` | Password flows | success |
 | `atc-auth.password.change_failed` | Wrong current password | failure |
+| `atc-auth.password.reset_failed` | Reset link used on a disabled account (meta: `reason`) | failure |
 | `atc-auth.account.disabled`, `atc-auth.account.enabled`, `atc-auth.account.deleted` | Admin actions on the account | success |
 
 `actor` and `target` are `{ "type": "user", "id": "<user id>" }` when the user is known; `atc-auth.login.failed` for an unknown email has neither, only the IP.

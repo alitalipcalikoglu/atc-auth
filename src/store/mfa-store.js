@@ -84,6 +84,8 @@ export class MfaStore {
   /** @param {string} userId @param {number} ttlMs @param {number} now @returns {string} the plain token */
   createChallenge(userId, ttlMs, now) {
     const token = randomBytes(32).toString('base64url');
+    // One open challenge per user: a new password step does not hand out five more code attempts.
+    this.stmt.challengesClear.run(userId);
     this.stmt.challengeInsert.run(MfaStore.hash(token), userId, now + ttlMs, now);
     return token;
   }

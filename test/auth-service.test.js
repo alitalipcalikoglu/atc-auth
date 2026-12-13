@@ -188,3 +188,56 @@ test('events: user lifecycle is published with ids only, never e-mail addresses'
   assert.deepEqual(out.map(([type]) => type), ['auth.user.created', 'auth.user.disabled', 'auth.user.enabled', 'auth.user.deleted']);
   assert.ok(out.every(([, d]) => Object.keys(d).join() === 'id' && d.id === user.id));
 });
+
+test('a locked account is refused before the password hash is computed', async () => {
+  const t = await testAuthService({ LOGIN_MAX_FAILURES: '3' });
+  await t.service.register({ email: 'cpu@example.com', password: GOOD_PASSWORD }, ctx);
+  for (let i = 0; i < 3; i++) await rejectsWith(t.service.login({ email: 'cpu@example.com', password: 'wrong' }, ctx), 'INVALID_CREDENTIALS');
+  const hasher = /** @type {any} */ (t.service).hasher;
+  let verifies = 0;
+  const original = hasher.verify.bind(hasher);
+  hasher.verify = async (/** @type {string} */ p, /** @type {string} */ h) => { verifies += 1; return original(p, h); };
+  await rejectsWith(t.service.login({ email: 'cpu@example.com', password: GOOD_PASSWORD }, ctx), 'ACCOUNT_LOCKED');
+  assert.equal(verifies, 0);
+  hasher.verify = original;
+});
+
+test('two registrations racing past the e-mail check: the loser gets EMAIL_TAKEN, not a constraint error', async () => {
+  const t = await testAuthService();
+  await t.service.register({ email: 'race@example.com', password: GOOD_PASSWORD }, ctx);
+  const byEmail = t.users.byEmail.bind(t.users);
+  t.users.byEmail = () => undefined; // the pre-check saw nothing; only the UNIQUE index stands
+  await rejectsWith(t.service.register({ email: 'race@example.com', password: GOOD_PASSWORD }, ctx), 'EMAIL_TAKEN');
+  await rejectsWith(t.service.adminSetEmail((await t.service.register({ email: 'other@example.com', password: GOOD_PASSWORD }, ctx)).user.id, 'race@example.com', ctx), 'EMAIL_TAKEN');
+  t.users.byEmail = byEmail;
+});
+
+test('a reset link issued before the account was disabled cannot reset its password', async () => {
+  const t = await testAuthService({ RESEND_COOLDOWN_SEC: '0' });
+  const { user } = await t.service.register({ email: 'off@example.com', password: GOOD_PASSWORD }, ctx);
+  await t.service.forgotPassword('off@example.com', ctx);
+  const token = t.mailer.lastToken('reset');
+  t.service.updateUser(user.id, { status: 'disabled' }, ctx);
+  await rejectsWith(t.service.resetPassword({ token, password: 'another very good password' }, ctx), 'ACCOUNT_DISABLED');
+  assert.equal(t.users.byId(user.id)?.email_verified_at, null, 'nothing was changed');
+  assert.ok(t.events.forUser(user.id, { limit: 10 }).some((e) => e.type === 'password.reset_failed'));
+});
+
+test('adminPatch: name, status and e-mail change in one transaction; a taken e-mail changes nothing', async () => {
+  const t = await testAuthService();
+  const { user } = await t.service.register({ email: 'p1@example.com', password: GOOD_PASSWORD, name: 'Before' }, ctx);
+  await t.service.register({ email: 'taken@example.com', password: GOOD_PASSWORD }, ctx);
+  await rejectsWith(t.service.adminPatch(user.id, { name: 'After', status: 'disabled', email: 'taken@example.com' }, ctx), 'EMAIL_TAKEN');
+  assert.deepEqual([t.users.byId(user.id)?.name, t.users.byId(user.id)?.status], ['Before', 'active']);
+  const patched = await t.service.adminPatch(user.id, { name: 'After', status: 'disabled', email: 'p2@example.com' }, ctx);
+  assert.deepEqual([patched.name, patched.status, patched.email, patched.email_verified_at], ['After', 'disabled', 'p2@example.com', null]);
+  assert.equal(t.mailer.sent.filter((m) => m.kind === 'verify').length, 3, 'the new address gets a verification mail');
+});
+
+test('exportUser returns every event, not the first thousand', async () => {
+  const t = await testAuthService();
+  const { user } = await t.service.register({ email: 'big@example.com', password: GOOD_PASSWORD }, ctx);
+  for (let i = 0; i < 1_205; i++) t.events.record({ userId: user.id, type: 'login.failed', ip: '198.51.100.9', meta: { i } }, t.clock.now + i);
+  const out = t.service.exportUser(user.id);
+  assert.equal(out.events.length, 1_205 + 1);
+});

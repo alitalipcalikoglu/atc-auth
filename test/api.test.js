@@ -280,3 +280,13 @@ test('Idempotency-Key: opt-in on admin create routes only; MFA secrets are never
   const stored = /** @type {any} */ (t.db.raw.prepare("SELECT COUNT(*) AS n FROM service_idempotency WHERE idem_key IN ('login-idem-1', 'mfa-setup-idem-1')").get());
   assert.equal(stored.n, 0);
 });
+
+test('rate limit: requests with a wrong key count too (bucketed by address) and end in 429', async () => {
+  const small = await testAuthService({ RATE_LIMIT_MAX: '3' });
+  const smallApp = await new AuthApi({ config: small.config, service: small.service, jwt: small.signer, db: small.db, mailer: small.mailer, users: small.users, sessions: small.sessions, events: small.events, version: '1.0.0', logger: silentLog }).build();
+  const codes = [];
+  for (let i = 0; i < 4; i++) codes.push((await smallApp.inject({ method: 'GET', url: '/v1/users', headers: { authorization: `Bearer ${'z'.repeat(40)}${i}` }, remoteAddress: '203.0.113.77' })).statusCode);
+  assert.deepEqual(codes, [401, 401, 401, 429]);
+  assert.equal((await smallApp.inject({ method: 'GET', url: '/v1/users', headers: auth, remoteAddress: '203.0.113.78' })).statusCode, 200, 'a valid key from elsewhere has its own bucket');
+  await smallApp.close();
+});
