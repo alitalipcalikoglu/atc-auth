@@ -4,6 +4,7 @@ import rateLimit from '@fastify/rate-limit';
 import Fastify from 'fastify';
 import { registerInfo, registerOpenApi, registerProbes, registerRequestContext, requestOptions } from '@atc-web/atc-service-core/fastify';
 import { Idempotency } from '@atc-web/atc-service-core/idempotency';
+import { Cursor, Page } from '@atc-web/atc-service-core/pagination';
 import { AuthError } from '../domain/errors.js';
 import { ApiKeyAuth } from './api-key-auth.js';
 import { Schemas } from './schemas.js';
@@ -17,18 +18,22 @@ import { AuditMetrics } from '../audit-metrics.js';
 /** @typedef {import('fastify').FastifyRequest} FastifyRequest */
 /** @typedef {import('fastify').FastifyReply} FastifyReply */
 
-/** Opaque keyset cursor for user listing. */
-class UserCursor {
-  /** @param {import('../types.js').UserRow} row */
-  static encode(row) {
-    return Buffer.from(`${row.created_at}:${row.id}`).toString('base64url');
+/** Keyset positions behind the opaque cursors of the user and event lists. */
+class ListCursors {
+  /**
+   * @param {Record<string, unknown>} p
+   * @returns {p is { at: number, id: string }}
+   */
+  static isUser(p) {
+    return Number.isSafeInteger(p.at) && typeof p.id === 'string' && /^usr_[0-9a-z]{6,12}[0-9a-f]{16}$/.test(p.id);
   }
 
-  /** @param {string} cursor */
-  static decode(cursor) {
-    const m = /^(\d{1,16}):(usr_[0-9a-z]{6,12}[0-9a-f]{16})$/.exec(Buffer.from(cursor, 'base64url').toString());
-    if (!m) throw Object.assign(new Error('invalid cursor'), { statusCode: 400, code: 'INVALID_CURSOR' });
-    return { createdAt: Number(m[1]), id: m[2] };
+  /**
+   * @param {Record<string, unknown>} p
+   * @returns {p is { id: number }}
+   */
+  static isEvent(p) {
+    return Number.isSafeInteger(p.id) && /** @type {number} */ (p.id) > 0;
   }
 }
 
@@ -193,11 +198,11 @@ export class AuthApi {
         return { items: u ? [Views.user(u)] : [], nextCursor: null };
       }
       const limit = q.limit ? Number(q.limit) : 20;
-      const page = { limit: limit + 1, before: q.cursor ? UserCursor.decode(q.cursor) : undefined };
+      const at = q.cursor ? Cursor.decode(q.cursor, ListCursors.isUser) : undefined;
+      const page = { limit: limit + 1, before: at ? { createdAt: at.at, id: at.id } : undefined };
       const rows = q.q ? this.users.search(q.q, page) : this.users.list(page);
-      const items = rows.slice(0, limit);
-      const last = items.at(-1);
-      return { items: items.map(Views.user), nextCursor: rows.length > limit && last ? UserCursor.encode(last) : null };
+      const { items, nextCursor } = Page.of(rows, limit, (last) => ({ at: last.created_at, id: last.id }));
+      return { items: items.map(Views.user), nextCursor };
     });
 
     api.get('/users/:id', { schema: { params: Schemas.idParams } }, async (request) => {
@@ -276,9 +281,10 @@ export class AuthApi {
       const q = /** @type {{ limit?: string, cursor?: string }} */ (request.query);
       if (!this.users.byId(id)) throw new AuthError('USER_NOT_FOUND', 'user not found');
       const limit = q.limit ? Number(q.limit) : 50;
-      const rows = this.events.forUser(id, { limit: limit + 1, beforeId: q.cursor ? Number(q.cursor) : undefined });
-      const items = rows.slice(0, limit);
-      return { items: items.map(Views.event), nextCursor: rows.length > limit ? String(items.at(-1)?.id) : null };
+      const beforeId = q.cursor ? Cursor.decode(q.cursor, ListCursors.isEvent).id : undefined;
+      const rows = this.events.forUser(id, { limit: limit + 1, beforeId });
+      const { items, nextCursor } = Page.of(rows, limit, (last) => ({ id: last.id }));
+      return { items: items.map(Views.event), nextCursor };
     });
 
     // ---- authentication flows

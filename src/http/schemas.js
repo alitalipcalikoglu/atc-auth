@@ -32,7 +32,7 @@ export class Schemas {
       email: Schemas.email,
       q: { type: 'string', minLength: 3, maxLength: 120 },
       limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' },
-      cursor: { type: 'string', maxLength: 128 },
+      cursor: { type: 'string', maxLength: 512 },
     },
   };
 
@@ -41,7 +41,7 @@ export class Schemas {
     additionalProperties: false,
     properties: {
       limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' },
-      cursor: { type: 'string', pattern: '^[0-9]{1,15}$' },
+      cursor: { type: 'string', maxLength: 512 },
     },
   };
 

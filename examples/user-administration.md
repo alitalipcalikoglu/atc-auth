@@ -69,10 +69,10 @@ authcurl "$AUTH/v1/users/usr_mgx1k2ab…/events?limit=20"
 { "items": [
     { "seq": 812, "type": "login.succeeded", "ip": "203.0.113.9", "meta": { "sessionId": "ses_mgx1k3cd…" }, "at": "…" },
     { "seq": 811, "type": "login.failed", "ip": "198.51.100.4", "meta": { "reason": "bad_password", "failures": 1 }, "at": "…" } ],
-  "nextCursor": "811" }
+  "nextCursor": "eyJpZCI6ODExfQ" }
 ```
 
-Older page: `?cursor=811` (opaque: pass `nextCursor` back as it is). Event types: `user.registered`, `email.verified`, `email.verification_resent`, `login.succeeded` (meta `method`: `password`, `password+totp`, `password+recovery`, `password+device`, `password+passkey`, `passkey`), `login.failed`, `login.mfa_required`, `login.mfa_failed`, `login.mfa_skipped`, `login.new_device`, `login.password_change_required`, `account.locked`, `user.unlocked`, `session.refreshed`, `session.reuse_detected`, `session.revoked`, `sessions.revoked_all`, `logout`, `password.reset_requested`, `password.reset`, `password.changed`, `password.change_failed`, `password.change_required`, `password.change_waived`, `mfa.*`, `mfa.device_remembered`, `mfa.device_forgotten`, `mfa.devices_forgotten`, `passkey.added`, `passkey.used`, `passkey.removed`, `passkey.failed`, `passkey.counter_regressed`, `email.*`, `account.disabled`, `account.enabled`, `account.anonymized`, `account.deleted`.
+Older page: `?cursor=eyJpZCI6ODExfQ` (opaque: pass `nextCursor` back as it is; anything else, including an old numeric `?cursor=811`, is `400 INVALID_CURSOR`). Event types: `user.registered`, `email.verified`, `email.verification_resent`, `login.succeeded` (meta `method`: `password`, `password+totp`, `password+recovery`, `password+device`, `password+passkey`, `passkey`), `login.failed`, `login.mfa_required`, `login.mfa_failed`, `login.mfa_skipped`, `login.new_device`, `login.password_change_required`, `account.locked`, `user.unlocked`, `session.refreshed`, `session.reuse_detected`, `session.revoked`, `sessions.revoked_all`, `logout`, `password.reset_requested`, `password.reset`, `password.changed`, `password.change_failed`, `password.change_required`, `password.change_waived`, `mfa.*`, `mfa.device_remembered`, `mfa.device_forgotten`, `mfa.devices_forgotten`, `passkey.added`, `passkey.used`, `passkey.removed`, `passkey.failed`, `passkey.counter_regressed`, `email.*`, `account.disabled`, `account.enabled`, `account.anonymized`, `account.deleted`.
 
 ## Unlock an account (`admin` key)
 

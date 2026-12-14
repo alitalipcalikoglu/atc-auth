@@ -124,6 +124,18 @@ test('register, list, get, verify, login, refresh, logout over HTTP', async () =
   assert.ok(res.json().nextCursor);
   assert.equal(res.json().items[0].type, 'logout');
   assert.equal(res.json().items[0].ip, '198.51.100.7');
+  const firstPage = res.json().items.map((/** @type {{ seq: number }} */ e) => e.seq);
+  res = await call('GET', `/v1/users/${user.id}/events?limit=3&cursor=${res.json().nextCursor}`);
+  assert.equal(res.statusCode, 200);
+  assert.ok(res.json().items.every((/** @type {{ seq: number }} */ e) => e.seq < Math.min(...firstPage)), 'the next page is older');
+
+  // Regression: the event cursor is the core opaque cursor; garbage, wrong-shape and the old numeric form are 400.
+  const userCursor = Buffer.from(JSON.stringify({ at: 1, id: user.id })).toString('base64url');
+  for (const bad of ['garbage!', 'bm90IGpzb24', userCursor, Buffer.from('[1]').toString('base64url'), Buffer.from('{"id":-1}').toString('base64url'), '811']) {
+    const r = await call('GET', `/v1/users/${user.id}/events?cursor=${encodeURIComponent(bad)}`);
+    assert.equal(r.statusCode, 400, bad);
+    assert.equal(r.json().error.code, 'INVALID_CURSOR', bad);
+  }
 });
 
 test('password flows: forgot, reset, change with X-Access-Token', async () => {
@@ -171,7 +183,13 @@ test('lockout returns 423 with Retry-After; metrics and user paging work', async
   assert.ok(page.json().nextCursor);
   page = await call('GET', `/v1/users?limit=2&cursor=${page.json().nextCursor}`);
   assert.ok(page.json().items.length >= 1);
-  assert.equal((await call('GET', '/v1/users?cursor=garbage')).json().error.code, 'INVALID_CURSOR');
+  // Regression: the user cursor is the core opaque cursor; garbage, wrong-shape and the old `<ms>:<id>` form are 400.
+  const oldForm = Buffer.from(`${Date.now()}:usr_abcdefgh0123456789abcdef`).toString('base64url');
+  for (const bad of ['garbage', 'not+base64', Buffer.from('{"id":5}').toString('base64url'), Buffer.from('{"at":"x","id":"usr_1"}').toString('base64url'), oldForm]) {
+    const r = await call('GET', `/v1/users?cursor=${encodeURIComponent(bad)}`);
+    assert.equal(r.statusCode, 400, bad);
+    assert.equal(r.json().error.code, 'INVALID_CURSOR', bad);
+  }
 
   const metrics = await call('GET', '/metrics');
   assert.match(metrics.body, /auth_users\{status="active"\} \d+/);

@@ -200,7 +200,7 @@ paths:
           description: Page size, 1-100. Default 20.
         - name: cursor
           in: query
-          schema: { type: string, maxLength: 128 }
+          schema: { type: string, maxLength: 512 }
           description: Opaque keyset cursor from a previous page's `nextCursor`.
       responses:
         "200":
@@ -217,8 +217,7 @@ paths:
                 validation:
                   value: { error: { code: VALIDATION_FAILED, message: "querystring/limit must match pattern \"^([1-9]|[1-9][0-9]|100)$\"", details: [] } }
                 invalidCursor:
-                  summary: "INVALID_CURSOR is a plain thrown object, not an AuthError instance — no `details` field (architectural inconsistency vs. every other domain error in this service, confirmed in source)."
-                  value: { error: { code: INVALID_CURSOR, message: "invalid cursor" } }
+                  value: { error: { code: INVALID_CURSOR, message: "cursor is not valid" } }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
@@ -506,7 +505,7 @@ paths:
           description: Page size, 1-100. Default 50.
         - name: cursor
           in: query
-          schema: { type: string, pattern: "^[0-9]{1,15}$" }
+          schema: { type: string, maxLength: 512 }
           description: Opaque `nextCursor` from the previous page.
       responses:
         "200":
@@ -514,7 +513,14 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/EventListResponse" }
-        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "400":
+          description: VALIDATION_FAILED (malformed query) or INVALID_CURSOR (cursor that does not decode).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+              examples:
+                invalidCursor:
+                  value: { error: { code: INVALID_CURSOR, message: "cursor is not valid" } }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/UserNotFound" }
         "429": { $ref: "#/components/responses/RateLimited" }
