@@ -29,9 +29,10 @@ MFA/WebAuthn/OIDC federation, authorization/roles (callers own that).
 SQLite (`DB_PATH`): `users` (email `UNIQUE`), `sessions` (refresh-token hash `UNIQUE`, previous-hash
 `UNIQUE` for rotation), `action_tokens` (verify/reset, hashed, single-use), `events` (per-user
 security log, append-only within this service; not the same table as the central `atc-audit` service),
-`outbox` (Stage 4: `id`/`at`/`payload`/`sent_at` — every row `EventStore.record()` writes into
-`events` gets a matching row here, in the same transaction; a background loop drains it to the audit
-service, see "Audit events" in README.md). Standard migration mechanism (`user_version`, WAL); 4 migrations
+`outbox` (Stage 4: `id`/`at`/`payload`/`sent_at` — with `AUDIT_URL` set, every row `EventStore.record()`
+writes into `events` gets a matching row here, in the same transaction; a background loop drains it to
+the audit service, see "Audit events" in README.md. Without `AUDIT_URL` nothing is written here and rows
+left from an earlier configuration go after `EVENT_RETENTION_DAYS`). Standard migration mechanism (`user_version`, WAL); 4 migrations
 (v1 base schema, v2 the `outbox` table, v3 email change, per-address lockouts and sign-in devices, v4 MFA and password history), applied in order on start; a
 database with data is snapshotted (`<path>.pre-v<n>-<timestamp>`) before the first pending one.
 
@@ -72,7 +73,10 @@ None for the notify call (one attempt; failure degrades gracefully as described 
 retried within the request). The audit-forwarding outbox drain retries a batch up to 6 times with
 backoff to 30 s per drain tick (same `AuditClient` retry policy every service uses), and — unlike a
 buffered forwarder — an undelivered row is retried again on every future tick and every future
-process start until it is acknowledged, not just within one drain attempt. Delivery is
+process start until it is acknowledged, not just within one drain attempt. A refusal of the service as
+a whole (401, 403, 404, a redirect) keeps every row and pauses the drain (5 s doubling to 5 min); an
+event the audit service finds invalid (400, 413, 422) is isolated by halving the batch, logged and
+settled alone. Delivery is
 at-least-once: a crash between a successful response and marking the row sent resends it, with the
 same id, next tick; the audit service's `UNIQUE(source, client_id)` makes that resend a no-op there.
 
@@ -112,15 +116,19 @@ unknown).
 `GET /metrics`: `auth_users{status}`, `auth_sessions_active` and `auth_passkeys` are computed from the database at
 request time (durable); process uptime is, unavoidably, process-local.
 
+`audit_forward_enabled`, `audit_forward_events_total{result}`, `audit_forward_pending` and
+`audit_forward_refused_status` cover audit forwarding (process-local; `pending` counts the durable outbox):
+alert on a rising `dropped`, a `pending` that does not drain or a non-zero `refused_status`.
+
 ## Logging
 
-Fastify's default request logging (`requestIdHeader: 'x-request-id'`, already accepted
-unconditionally from any caller — see OBSERVABILITY.md's trust-boundary note: this is an internal
+Fastify's default request logging (an inbound `X-Request-Id` of up to 128 characters is taken
+over from any caller — see OBSERVABILITY.md's trust-boundary note: this is an internal
 service, reached only from the gateway, console, or another backend). Redacts `authorization`.
 
 ## Tracing
 
-Accepts an inbound `X-Request-Id` unconditionally and logs it on every line via Fastify's default
+Accepts an inbound `X-Request-Id` of up to 128 characters (a longer one is replaced by a fresh id) and logs it on every line via Fastify's default
 request logging. Also parses an inbound `traceparent` via `@atc-web/atc-service-core`'s
 `registerRequestContext`, trust-gated on `TRUST_PROXY` (same boundary as `X-Forwarded-*`): trusted,
 the caller's trace-id is continued with a fresh span-id; untrusted or malformed, a fresh trace is
@@ -157,7 +165,7 @@ automatically — see README.md's upgrade note.
 
 ## Scaling model
 
-**B — single-node stateful.** One process, one SQLite file; the audit-forwarding buffer and the
+**B — single-node stateful.** One process, one SQLite file; the audit-forwarding drain and the
 Fastify rate limiter are per-instance.
 
 ## Single-node / multi-node guarantees
@@ -171,12 +179,11 @@ file is not the supported or tested deployment model.
 - notify down at registration time: the user account is still created, verification email is not
   sent, the response says so explicitly; `/ready` goes red so an operator notices notify is down
   even though auth itself is otherwise fine.
-- audit down while forwarding is configured: security events queue in the in-memory buffer and are
-  dropped, oldest first, past 5000 buffered; nothing about login/session behaviour itself degrades.
+- audit down, or refusing the key or URL, while forwarding is configured: security events stay in the
+  `outbox` table until they are delivered, across restarts; the table grows meanwhile (alert on
+  `audit_forward_pending` and `audit_forward_refused_status`). Login and session behaviour is unaffected.
 - Process killed without SIGTERM mid-transaction: SQLite's own transaction guarantee prevents a
-  half-written row; any security event whose `onRecord` fired inside that same transaction (several
-  domain methods record the event as part of the same `BEGIN IMMEDIATE` as the state change) is
-  only in the in-memory forwarder buffer at that point and is lost if the process dies before the
-  next flush — the local `events` table row itself, once the transaction committed, is durable.
+  half-written row; the `events` and `outbox` rows of a security event are part of the same transaction
+  as the state change, so they are durable once it committed and the next start delivers them.
 - Signing-key file lost without a backup: every previously issued access token becomes
   unverifiable; refresh tokens still work once a new key is provisioned (they are opaque, not JWTs).

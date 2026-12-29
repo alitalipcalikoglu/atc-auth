@@ -1,7 +1,7 @@
 /**
  * Periodic retention job: drops expired/revoked sessions, spent action tokens, expired MFA and
- * passkey challenges, expired remembered devices and old audit events. Runs once at start and then
- * on an interval.
+ * passkey challenges, expired remembered devices, old audit events and, with audit forwarding off,
+ * old outbox rows. Runs once at start and then on an interval.
  */
 export class Maintenance {
   static INTERVAL_MS = 3_600_000;
@@ -55,8 +55,9 @@ export class Maintenance {
         devices: this.mfa?.purgeDevices(now) ?? 0,
         passkeyChallenges: this.passkeys?.purgeChallenges(now) ?? 0,
         events: this.events.purge(now - this.options.eventRetentionDays * 86_400_000),
+        outbox: this.events.outboxDiscardIdle(now - this.options.eventRetentionDays * 86_400_000),
       };
-      if (result.sessions || result.tokens || result.events || result.guard) this.log.info(result, 'maintenance purged rows');
+      if (result.sessions || result.tokens || result.events || result.guard || result.outbox) this.log.info(result, 'maintenance purged rows');
       return result;
     } catch (err) {
       this.log.error({ err }, 'maintenance failed');

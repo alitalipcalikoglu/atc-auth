@@ -1,5 +1,4 @@
 import { Config } from './config.js';
-import { AuditClient } from '@atc-web/atc-service-core/audit';
 import { readServiceVersion } from '@atc-web/atc-service-core/fastify';
 import { Lifecycle } from '@atc-web/atc-service-core/lifecycle';
 import { AuditEvents } from './domain/audit-events.js';
@@ -20,6 +19,7 @@ import { EventStore } from './store/event-store.js';
 import { GuardStore } from './store/guard-store.js';
 import { SessionStore } from './store/session-store.js';
 import { UserStore } from './store/user-store.js';
+import { AuditForwarder } from './events/audit-forwarder.js';
 import { EventPublisher } from './events/event-publisher.js';
 
 /**
@@ -35,19 +35,12 @@ export class Application {
     this.users = new UserStore(this.db);
     this.sessions = new SessionStore(this.db);
     this.tokens = new ActionTokenStore(this.db);
-    this.events = new EventStore(this.db, AuditEvents.fromSecurityEvent);
+    this.events = new EventStore(this.db, config.audit ? AuditEvents.fromSecurityEvent : null);
     this.guard = new GuardStore(this.db);
     // Outbox mode, not buffered: a security event must survive a crash between the business
     // mutation that caused it and the network call that reports it — see EventStore.record and
-    // docs/READINESS.md's Persistence section for why every other service stays buffered.
-    this.audit = new AuditClient({
-      target: config.audit,
-      outbox: {
-        pending: (limit) => this.events.outboxPending(limit),
-        markSent: (ids) => this.events.outboxMarkSent(ids),
-        purge: () => this.events.outboxPurge(config.auditOutboxRetentionDays),
-      },
-    });
+    // docs/READINESS.md's Persistence section. Without AUDIT_URL no outbox row is written at all.
+    this.audit = new AuditForwarder({ target: config.audit, events: this.events, retentionDays: config.auditOutboxRetentionDays });
     this.publisher = new EventPublisher({ source: 'atc-auth', target: config.webhookOut });
     this.jwt = JwtSigner.fromFiles({
       privateKeyPath: config.jwtPrivateKeyPath,
@@ -116,8 +109,7 @@ export class Application {
         passkeyChallengeTtlMs: config.passkeyChallengeTtlSec * 1000,
       },
     });
-    const { audit, events } = this;
-    const api = new AuthApi({ config, service, jwt: this.jwt, db: this.db, mailer: this.mailer, users: this.users, sessions: this.sessions, events: this.events, publisher: this.publisher, version: this.version, audit: { get enabled() { return audit.enabled; }, get stats() { return audit.stats; }, get backlog() { return events.outboxPending(1000).length; } } });
+    const api = new AuthApi({ config, service, jwt: this.jwt, db: this.db, mailer: this.mailer, users: this.users, sessions: this.sessions, events: this.events, publisher: this.publisher, version: this.version, audit: this.audit });
     const app = await api.build();
     this.app = app;
     service.log = app.log.child({ component: 'atc-auth' });

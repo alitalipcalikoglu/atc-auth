@@ -192,6 +192,7 @@ test('lockout returns 423 with Retry-After; metrics and user paging work', async
   }
 
   const metrics = await call('GET', '/metrics');
+  assert.match(metrics.body, /^audit_forward_refused_status 0$/m);
   assert.match(metrics.body, /auth_users\{status="active"\} \d+/);
   assert.match(metrics.body, /auth_sessions_active \d+/);
 

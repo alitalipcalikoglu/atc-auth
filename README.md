@@ -166,6 +166,7 @@ Class-based; dependencies are injected through constructors, `src/application.js
 | `AuthService` | `src/domain/auth-service.js` | All use-cases |
 | `PasswordPolicy`, `AuthError`, `Mailer` → `NotifyMailer` | `src/domain/` | Rules, errors, outbound mail |
 | `AuthApi`, `ApiKeyAuth`, `Schemas`, `Views` | `src/http/` | Fastify routes and shapes |
+| `AuditForwarder`, `EventPublisher` | `src/events/` | Audit forwarding from the outbox; best-effort user events |
 | `Maintenance` | `src/maintenance.js` | Hourly retention purge |
 | `KeyGenerator` | `scripts/keygen.js` | Signing key pair |
 
@@ -181,9 +182,9 @@ With `WEBHOOK_OUT_URL` set, the service publishes `auth.user.created`, `auth.use
 
 ## Audit events
 
-With `AUDIT_URL` and `AUDIT_API_KEY` set, every security event this service records per user (registration, verification, login success and failure with the reason, lockout, refresh, logout, session revocation, password reset and change, account disable/enable/delete) is also forwarded to the audit service as `auth.<event type>` with the user as actor and target, the client IP and the event's metadata. Attempts that did not succeed carry `outcome: "failure"`. Details: [examples/audit-events.md](examples/audit-events.md).
+With `AUDIT_URL` and `AUDIT_API_KEY` set, every security event this service records per user (registration, verification, login success and failure with the reason, lockout, refresh, logout, session revocation, password reset and change, account disable/enable/delete) is also forwarded to the audit service as `atc-auth.<event type>` with the user as actor and target, the client IP and the event's metadata. Attempts that did not succeed carry `outcome: "failure"`. Details: [examples/audit-events.md](examples/audit-events.md).
 
-**Durability:** unlike every other service here, forwarding is not an in-memory buffer — it is a transactional outbox. `EventStore.record()` writes the event into this service's own `events` table *and* a row in `outbox` in the same SQLite transaction as whatever business mutation the event describes (password change, login, …): the two commit or roll back together, so an event is never forwarded before its mutation has durably committed, and never exists at all if that mutation's transaction rolled back. A background loop drains `outbox` and posts to the audit service, marking each row sent only after a successful response; a crash at any point before that (including a crash *after* a successful response but before the row is marked) is safe, not silent data loss or a duplicate audit record — delivery resumes on the next start from whatever is still unmarked, using the same row id every attempt, and the audit service's own `UNIQUE(source, client_id)` on that id makes a resend a no-op there. Delivery is at-least-once, never zero-times and never (from audit's perspective) more than once. Sent rows are kept `AUDIT_OUTBOX_RETENTION_DAYS` (default 7) before being purged; undelivered rows are never purged regardless of age. None of this touches the response time or success of the business request itself — an unreachable audit service delays only when its event is *eventually* forwarded, never whether `POST /v1/auth/login` (etc.) succeeds.
+**Durability:** forwarding does not use an in-memory buffer but a transactional outbox. `EventStore.record()` writes the event into this service's own `events` table *and* a row in `outbox` in the same SQLite transaction as whatever business mutation the event describes (password change, login, …): the two commit or roll back together, so an event is never forwarded before its mutation has durably committed, and never exists at all if that mutation's transaction rolled back. A background loop drains `outbox` and posts to the audit service, marking a row settled only once it was delivered, or once the audit service found that one event invalid (`400`, `413` or `422` for the event alone, after a retry without its metadata; it is then logged with its id and counted as `dropped`). A `401`, `403`, `404`, a redirect or an outage settles nothing: every row stays, the drain backs off (5 s doubling to 5 min) and `audit_forward_refused_status` shows the status until the audit service accepts events again; one bad row never holds back or takes down the others. A crash at any point before a row is marked (including a crash *after* a successful response) is safe, not silent data loss or a duplicate audit record — delivery resumes on the next start from whatever is still unmarked, using the same row id every attempt, and the audit service's own `UNIQUE(source, client_id)` on that id makes a resend a no-op there. Delivery is at-least-once, and never (from audit's perspective) more than once. Events are cut to the field limits of the audit service before they are stored. Sent rows are kept `AUDIT_OUTBOX_RETENTION_DAYS` (default 7) before being purged; undelivered rows are never purged regardless of age while `AUDIT_URL` is set, so alert on `audit_forward_pending`. Without `AUDIT_URL` no outbox row is written, the security log in `events` stays the only record, and rows left from an earlier configuration are deleted after `EVENT_RETENTION_DAYS`; events from that time are not forwarded when an audit service is configured later. None of this touches the response time or success of the business request itself — an unreachable audit service delays only when its event is *eventually* forwarded, never whether `POST /v1/auth/login` (etc.) succeeds.
 
 ## Scaling model
 
@@ -193,7 +194,7 @@ file is not the supported or tested deployment model.
 
 ## Observability
 
-Accepts an inbound `X-Request-Id` unconditionally and logs it via Fastify's default request
+Accepts an inbound `X-Request-Id` of up to 128 characters (a longer one is replaced by a fresh id) and logs it via Fastify's default request
 logging. Also parses an inbound `traceparent`, trusted only when `TRUST_PROXY=true` — the caller's
 trace-id is continued with a fresh span-id for this hop, both logged as `traceId`/`spanId` via
 `@atc-web/atc-service-core`'s `registerRequestContext`. Its own call to `atc-notify`
@@ -204,7 +205,7 @@ does. See [OBSERVABILITY.md](../atc-stack/docs/OBSERVABILITY.md).
 
 Event publishing is observable as `events_publish_enabled`, `events_publish_total{result="published|sent|dropped|failed"}` and `events_publish_pending`.
 
-Audit forwarding is observable too: `audit_forward_enabled`, `audit_forward_events_total{result="recorded|sent|dropped|failed"}` and `audit_forward_pending`. A rising `dropped`, or a `pending` that does not drain, means audit events are being lost or delayed; alert on it.
+Audit forwarding is observable too: `audit_forward_enabled`, `audit_forward_events_total{result="recorded|sent|dropped|failed"}`, `audit_forward_pending` and `audit_forward_refused_status` (the HTTP status with which the audit service currently refuses this one, for example 401 for a wrong key; 0 = none). A rising `dropped`, a `pending` that does not drain or a non-zero `refused_status` means audit events are being lost or delayed; alert on it.
 
 ## Backup / restore
 

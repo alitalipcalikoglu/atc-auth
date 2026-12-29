@@ -7,7 +7,15 @@ AUDIT_URL=http://10.0.0.5:3005
 AUDIT_API_KEY=<the auth key from AUDIT_API_KEYS, role write>
 ```
 
-Every event stored in the per-user security log (`GET /v1/users/:id/events`) is durably queued for forwarding in the same database transaction as the change it describes (see "Audit events" in README.md for the transactional-outbox durability contract), so the audit service ends up with the same history across every service, in one hash chain. The key id becomes the event `source`. A background loop drains the queue every 2 seconds in batches, retried with backoff and stable, idempotent ids; a request is never slowed down or failed by auditing, and a crash before delivery never loses the event — it is retried on the next drain or the next process start.
+Every event stored in the per-user security log (`GET /v1/users/:id/events`) is durably queued for forwarding in the same database transaction as the change it describes (see "Audit events" in README.md for the transactional-outbox durability contract), so the audit service ends up with the same history across every service, in one hash chain. The key id becomes the event `source`. A background loop drains the queue every 2 seconds in batches, retried with backoff and stable, idempotent ids; a request is never slowed down or failed by auditing, and a crash before delivery never loses the event — it is retried on the next drain or the next process start. A wrong or rotated key (401, 403) and a wrong URL (404, redirect) keep every event too: fix `AUDIT_API_KEY` or `AUDIT_URL` and restart, and the backlog is delivered. Only an event the audit service finds invalid on its own is given up, with an error line naming its id.
+
+While both variables are empty nothing is queued: events from that time stay in the per-user log and are not forwarded later.
+
+```bash
+curl -s -H "Authorization: Bearer $AUTH_KEY" "$AUTH/metrics" | grep audit_forward
+# audit_forward_pending 12           rows waiting in the outbox
+# audit_forward_refused_status 401   the audit service refuses this key; 0 = fine
+```
 
 ## Actions
 

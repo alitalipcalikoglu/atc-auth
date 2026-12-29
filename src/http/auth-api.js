@@ -9,7 +9,7 @@ import { AuthError } from '../domain/errors.js';
 import { ApiKeyAuth } from './api-key-auth.js';
 import { Schemas } from './schemas.js';
 import { Views } from './views.js';
-import { AuditMetrics } from '../audit-metrics.js';
+import { AuditMetrics } from '@atc-web/atc-service-core/audit';
 
 /** @typedef {import('../config.js').Config} Config */
 /** @typedef {import('../domain/auth-service.js').AuthService} AuthService */
