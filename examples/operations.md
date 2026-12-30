@@ -32,7 +32,7 @@ Required: `AUTH_API_KEYS`, `JWT_PRIVATE_KEY_PATH`, `JWT_ISSUER`, `JWT_AUDIENCE`,
 
 - `JWT_ISSUER` is the public URL clients see, e.g. the gateway (`https://api.example.com`), not the internal address.
 - `NOTIFY_API_KEY` must be one of notify's `NOTIFY_API_KEYS` secrets, ideally an entry named `atc-auth`.
-- `TRUST_PROXY_HOPS` is the number of proxies that append to `X-Forwarded-For` before a request arrives here: `1` behind a gateway or nginx that faces the clients, `2` when a load balancer stands in front of that one, `0` when reached directly.
+- `TRUSTED_PROXIES` lists the addresses (or CIDR ranges) of the proxies in front of this service: the gateway or nginx it is reached through. Empty when reached directly; forwarding headers from any address that is not listed are ignored.
 - One `AUTH_API_KEYS` entry per caller (`gateway:…`, `admin-panel:…`).
 
 ## Process manager

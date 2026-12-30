@@ -133,7 +133,7 @@ Optional features and their switches: `SESSION_SLIDING` + `SESSION_MAX_LIFETIME`
 
 Shutdown budget: `AUDIT_DRAIN_MS` (default `5000`; `30s` and the other duration forms are accepted) is how long the audit backlog may keep being delivered after SIGTERM. `Config.forceExitMs` = `NOTIFY_TIMEOUT_MS` + `PASSWORD_BREACH_TIMEOUT_MS` + `AUDIT_DRAIN_MS` + 5 000 (17 000 ms by default); PM2's `kill_timeout` in `ecosystem.config.cjs` is 20 000 ms and must stay above it when you raise those variables. See [docs/READINESS.md](docs/READINESS.md).
 
-`TRUST_PROXY_HOPS` (default `0`) is the number of reverse proxies in front of this service that append to `X-Forwarded-For`; the client address is the entry the outermost of them added, and the socket's own address when the header has fewer entries. Behind atc-gateway that is `1` plus the gateway's own `TRUST_PROXY_HOPS`. The former `TRUST_PROXY` is refused at startup.
+`TRUSTED_PROXIES` (default empty) lists the reverse proxies whose `X-Forwarded-*` headers count: addresses and CIDR ranges, IPv4 and IPv6, comma separated, no host names. From a listed peer the client is the first address in `X-Forwarded-For`, from the right, that is not listed; the forwarding headers of any other peer are ignored and its socket address counts, so the service may be reachable directly and through a proxy. Behind atc-gateway list the address the gateway connects from (`127.0.0.1,::1` on one host, the container's fixed address in a Compose network), nothing in front of it, and never a range clients connect from. An unusable entry, or a leftover `TRUST_PROXY` or `TRUST_PROXY_HOPS`, stops the start.
 
 Key rotation: run `npm run keygen -- keys/jwt-2027`, point `JWT_PRIVATE_KEY_PATH` at the new private key and `JWT_PREVIOUS_PUBLIC_KEY_PATH` at the old public key, restart. Tokens signed by the old key stay valid until they expire; JWKS publishes both. Remove the previous key after `ACCESS_TOKEN_TTL_SEC` has passed.
 
@@ -201,7 +201,7 @@ file is not the supported or tested deployment model.
 ## Observability
 
 Accepts an inbound `X-Request-Id` of up to 128 characters (a longer one is replaced by a fresh id) and logs it via Fastify's default request
-logging. Also parses an inbound `traceparent`, trusted only when `TRUST_PROXY_HOPS` is above 0 — the caller's
+logging. Also parses an inbound `traceparent`, trusted only from one of the `TRUSTED_PROXIES` — the caller's
 trace-id is continued with a fresh span-id for this hop, both logged as `traceId`/`spanId` via
 `@atc-web/atc-service-core`'s `registerRequestContext`. Its own call to `atc-notify`
 (`src/domain/mailer.js`) explicitly propagates the active trace (`RequestContext#propagationHeaders()`), except for mails from the background queue, which belong to no request;
