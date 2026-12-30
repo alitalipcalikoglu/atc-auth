@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { ResponseBody } from '@atc-web/atc-service-core/http';
 
 /**
  * Optional check against the Have I Been Pwned password range API (k-anonymity): only the first five
@@ -32,8 +33,11 @@ export class BreachCheck {
     const suffix = sha1.slice(5);
     try {
       const res = await this.fetch(`${this.url}/range/${prefix}`, { headers: { 'add-padding': 'true', 'user-agent': 'atc-auth' }, redirect: 'error', signal: AbortSignal.timeout(this.timeoutMs) });
-      if (!res.ok) throw new Error(`range API answered ${res.status}`);
-      for (const line of (await res.text()).split('\n')) {
+      if (!res.ok) {
+        await ResponseBody.discard(res);
+        throw new Error(`range API answered ${res.status}`);
+      }
+      for (const line of (await ResponseBody.text(res)).split('\n')) {
         const [hash, n] = line.trim().split(':');
         if (hash === suffix) return Number(n) || 0;
       }

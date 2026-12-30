@@ -3,13 +3,13 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { AuditClient, AuditOutbox } from '@atc-web/atc-service-core/audit';
 import { Application } from '../src/application.js';
 import { Database } from '../src/db.js';
 import { AuditEvents } from '../src/domain/audit-events.js';
-import { AuditForwarder } from '../src/events/audit-forwarder.js';
 import { Maintenance } from '../src/maintenance.js';
 import { EventStore } from '../src/store/event-store.js';
-import { READ_KEY, silentLog, testConfig, testDb, testKeyPair } from './helpers.js';
+import { READ_KEY, silentLog, testConfig, testDb, testKeyPair, testOutbox } from './helpers.js';
 
 const DAY = 86_400_000;
 const target = { url: 'http://audit.test', apiKey: 'a'.repeat(40) };
@@ -40,8 +40,9 @@ class FakeAudit {
 
 /** @param {Database} db @param {FakeAudit} audit */
 function wire(db, audit) {
-  const events = new EventStore(db, AuditEvents.fromSecurityEvent);
-  const forwarder = new AuditForwarder({ target, events, retentionDays: 7, fetch: audit.fetch, sleep: async () => {}, logger: silentLog });
+  const outbox = new AuditOutbox(db, { table: 'outbox', retentionMs: 7 * DAY });
+  const events = new EventStore(db, outbox, AuditEvents.fromSecurityEvent);
+  const forwarder = new AuditClient({ target, outbox, fetch: audit.fetch, sleep: async () => {}, logger: silentLog });
   return { events, forwarder };
 }
 
@@ -53,10 +54,10 @@ test('outbox: a refused key or URL (401, 403, 404, redirect) settles no row; the
     events.record({ userId: 'u1', type: 'logout' }, 2000);
     audit.status = status;
     await forwarder.flush();
-    assert.deepEqual([events.outboxCount(), forwarder.stats.dropped, forwarder.refusal?.status], [2, 0, status]);
+    assert.deepEqual([events.outbox.count(), forwarder.stats.dropped, forwarder.refusal?.status], [2, 0, status]);
     audit.status = 0;
     await forwarder.flush();
-    assert.deepEqual([events.outboxCount(), forwarder.refusal, audit.actions()], [0, null, ['login.succeeded', 'logout']]);
+    assert.deepEqual([events.outbox.count(), forwarder.refusal, audit.actions()], [0, null, ['login.succeeded', 'logout']]);
   }
 });
 
@@ -68,7 +69,7 @@ test('outbox: one invalid event, or one unreadable row, costs only itself', asyn
   db.prepare("INSERT INTO outbox (id, at, payload) VALUES ('unreadable-row', 1, '{not json')").run();
   await forwarder.flush();
   assert.deepEqual(audit.actions(), ['a', 'b', 'c', 'd']);
-  assert.deepEqual([events.outboxCount(), forwarder.stats.dropped, forwarder.stats.sent], [0, 2, 4]);
+  assert.deepEqual([events.outbox.count(), forwarder.stats.dropped, forwarder.stats.sent], [0, 2, 4]);
 });
 
 test('outbox: a restart in the middle of a refusal delivers every row exactly once', async () => {
@@ -85,7 +86,7 @@ test('outbox: a restart in the middle of a refusal delivers every row exactly on
     assert.equal(first.forwarder.refusal?.status, 401);
     const delivered = audit.stored.length;
     assert.ok(delivered > 0 && delivered < 4, 'part of the batch was accepted before the refusal');
-    assert.equal(first.events.outboxCount(), 5 - delivered);
+    assert.equal(first.events.outbox.count(), 5 - delivered);
     assert.deepEqual(await first.forwarder.drain({ timeoutMs: 1000 }), { pending: 5 - delivered, timedOut: false }, 'shutdown does not wait for a refused key');
     await first.forwarder.close();
     db1.close();
@@ -93,11 +94,11 @@ test('outbox: a restart in the middle of a refusal delivers every row exactly on
     const db2 = new Database(path);
     const second = wire(db2, audit);
     await second.forwarder.flush();
-    assert.equal(second.events.outboxCount(), 5 - delivered, 'still refused after the restart: still nothing lost');
+    assert.equal(second.events.outbox.count(), 5 - delivered, 'still refused after the restart: still nothing lost');
     audit.acceptOnly = Infinity;
     await second.forwarder.flush();
     assert.deepEqual(audit.actions().sort(), ['a', 'b', 'c', 'd']);
-    assert.deepEqual([second.events.outboxCount(), second.forwarder.stats.dropped], [0, 1]);
+    assert.deepEqual([second.events.outbox.count(), second.forwarder.stats.dropped], [0, 1]);
     db2.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -108,29 +109,30 @@ test('outbox: events are clamped before they are stored, and one that cannot be 
   const { events } = wire(testDb(), new FakeAudit());
   /** @type {any} */ const huge = { count: 5n };
   assert.throws(() => JSON.stringify(huge));
-  const store = new EventStore(testDb(), (e, at) => ({ ...AuditEvents.fromSecurityEvent(e, at), meta: huge }));
+  const other = testDb();
+  const store = new EventStore(other, testOutbox(other), (e, at) => ({ ...AuditEvents.fromSecurityEvent(e, at), meta: huge }));
   store.record({ userId: 'u'.repeat(500), type: 'x'.repeat(500), ip: 'not-an-address' }, 1000);
-  const payload = JSON.parse(store.outboxPending(1)[0].payload);
+  const payload = JSON.parse(store.outbox.pending(1)[0].payload);
   assert.deepEqual([payload.action.length, payload.actor.id.length, payload.target.id.length, payload.ip, payload.meta], [120, 128, 128, undefined, { count: '5' }]);
   assert.equal('at' in payload || 'id' in payload, false, 'id and at live in their own columns');
   events.record({ userId: 'u1', type: 'logout', ip: '203.0.113.9' }, 1000);
-  assert.deepEqual(JSON.parse(events.outboxPending(1)[0].payload), { action: 'atc-auth.logout', outcome: 'success', actor: { type: 'user', id: 'u1' }, target: { type: 'user', id: 'u1' }, ip: '203.0.113.9' });
+  assert.deepEqual(JSON.parse(events.outbox.pending(1)[0].payload), { action: 'atc-auth.logout', outcome: 'success', actor: { type: 'user', id: 'u1' }, target: { type: 'user', id: 'u1' }, ip: '203.0.113.9' });
 });
 
 test('outbox: without an audit service nothing is queued and old rows follow the event retention; with one, undelivered rows never expire', () => {
   const db = testDb();
   const now = 200 * DAY;
-  const on = new EventStore(db, AuditEvents.fromSecurityEvent);
+  const on = new EventStore(db, testOutbox(db), AuditEvents.fromSecurityEvent);
   on.record({ userId: 'u1', type: 'login.succeeded' }, now - 100 * DAY);
   on.record({ userId: 'u1', type: 'login.succeeded' }, now - 100 * DAY + 1);
-  on.outboxMarkSent([on.outboxPending(1)[0].id]);
+  on.outbox.markSent([on.outbox.pending(1)[0].id]);
   db.prepare('UPDATE outbox SET sent_at = ? WHERE sent_at IS NOT NULL').run(now - 100 * DAY);
   on.record({ userId: 'u1', type: 'login.succeeded' }, now - DAY);
   const rows = () => Number(/** @type {any} */ (db.prepare('SELECT COUNT(*) AS n FROM outbox').get()).n);
   assert.equal(on.outboxDiscardIdle(now), 0);
   assert.equal(rows(), 3);
 
-  const off = new EventStore(db, null);
+  const off = new EventStore(db, testOutbox(db), null);
   for (let i = 0; i < 50; i++) off.record({ userId: 'u1', type: 'login.failed', ip: '203.0.113.9' }, now);
   assert.equal(rows(), 3, 'no outbox row without a target');
   assert.equal(off.forUser('u1', { limit: 100 }).length, 53, 'the local security log is complete');
@@ -165,6 +167,6 @@ test('application: /metrics shows the refusal and the backlog of the real wiring
 
   const off = await start({});
   off.events.record({ userId: 'u1', type: 'login.succeeded' });
-  assert.equal(off.events.outboxCount(), 0);
+  assert.equal(off.events.outbox.count(), 0);
   assert.match(await metrics(off), /^audit_forward_pending 0$/m);
 });

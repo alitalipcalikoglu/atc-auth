@@ -6,14 +6,14 @@ import { ActionTokenStore } from '../src/store/action-token-store.js';
 import { EventStore } from '../src/store/event-store.js';
 import { SessionStore } from '../src/store/session-store.js';
 import { UserStore } from '../src/store/user-store.js';
-import { silentLog, testDb } from './helpers.js';
+import { silentLog, testDb, testOutbox } from './helpers.js';
 
 test('Maintenance purges expired sessions, spent tokens and old events', () => {
   const db = testDb();
   const users = new UserStore(db);
   const sessions = new SessionStore(db);
   const tokens = new ActionTokenStore(db);
-  const events = new EventStore(db, AuditEvents.fromSecurityEvent);
+  const events = new EventStore(db, testOutbox(db), AuditEvents.fromSecurityEvent);
   const u = users.create({ email: 'a@b.co', passwordHash: 'h' });
   const day = 86_400_000;
   const now = 100 * day;

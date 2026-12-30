@@ -40,7 +40,7 @@ test('admin unlock clears the account lock and every address lock, and is record
   const ev = t.events.forUser(user.id, { limit: 50 }).find((e) => e.type === 'user.unlocked');
   assert.ok(ev);
   assert.deepEqual(JSON.parse(/** @type {string} */ (ev.meta)), { by: 'admin', wasLocked: true });
-  const outbox = t.events.outboxPending(100).map((r) => JSON.parse(r.payload)).find((p) => p.action === 'atc-auth.user.unlock');
+  const outbox = t.events.outbox.pending(100).map((r) => JSON.parse(r.payload)).find((p) => p.action === 'atc-auth.user.unlock');
   assert.ok(outbox, 'audit action is atc-auth.user.unlock');
   assert.throws(() => t.service.adminUnlock('usr_000000' + 'a'.repeat(16), ctx), code('USER_NOT_FOUND'));
 });

@@ -16,7 +16,7 @@ MFA/WebAuthn/OIDC federation, authorization/roles (callers own that).
   `mail_queue` and sent in the background. notify's own `/health` is part of `/ready`.
 - audit (`AUDIT_URL`/`AUDIT_API_KEY`), optional, both-or-neither: forwards every recorded security
   event as `auth.<type>` (Stage 0/on).
-- `atc-webhook-out` (`WEBHOOK_OUT_URL` + `WEBHOOK_OUT_API_KEY`, a publish-role key): optional,
+- `atc-webhook-out` (`WEBHOOK_OUT_URL`, https unless `ALLOW_INSECURE_URLS=true`, + `WEBHOOK_OUT_API_KEY`, a publish-role key): optional,
   both-or-neither. Account, session and MFA events are published best effort from a bounded in-memory queue (500
   events, three retries, an idempotency key each) in the background; the request path never waits
   on it, and events still queued at a restart are lost (atc-stack `docs/EVENTS.md`).

@@ -55,7 +55,7 @@ export class AuthApi {
    * @param {import('../store/session-store.js').SessionStore} deps.sessions
    * @param {import('../store/event-store.js').EventStore} deps.events
    * @param {string} deps.version
-   * @param {import('../events/event-publisher.js').EventPublisher} [deps.publisher]
+   * @param {import('@atc-web/atc-service-core/events').EventPublisher} [deps.publisher]
    * @param {Parameters<typeof AuditMetrics.lines>[0]} [deps.audit] Audit forwarding state, for /metrics.
    * @param {import('../types.js').Logger} [deps.logger]
    */

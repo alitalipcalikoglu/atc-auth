@@ -6,7 +6,7 @@ import { ActionTokenStore } from '../src/store/action-token-store.js';
 import { EventStore } from '../src/store/event-store.js';
 import { SessionStore } from '../src/store/session-store.js';
 import { UserStore } from '../src/store/user-store.js';
-import { testDb } from './helpers.js';
+import { testDb, testOutbox } from './helpers.js';
 
 test('UserStore normalises email, paginates and tracks login failures with lockout', () => {
   const db = testDb();
@@ -97,7 +97,7 @@ test('ActionTokenStore issues single-use tokens and invalidates earlier ones', (
 
 test('EventStore records and pages events', () => {
   const db = testDb();
-  const events = new EventStore(db, AuditEvents.fromSecurityEvent);
+  const events = new EventStore(db, testOutbox(db), AuditEvents.fromSecurityEvent);
   for (let i = 0; i < 5; i++) events.record({ userId: 'u', type: `t${i}`, meta: { i } }, i);
   events.record({ type: 'anon' }, 9);
   const page = events.forUser('u', { limit: 2 });

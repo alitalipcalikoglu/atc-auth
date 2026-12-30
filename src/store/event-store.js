@@ -1,9 +1,7 @@
-import { randomUUID } from 'node:crypto';
-import { AuditClient } from '@atc-web/atc-service-core/audit';
-
 /** @typedef {import('../db.js').Database} Database */
 /** @typedef {import('../types.js').EventRow} EventRow */
 /** @typedef {import('@atc-web/atc-service-core/audit').AuditEvent} AuditEvent */
+/** @typedef {import('@atc-web/atc-service-core/audit').AuditOutbox} AuditOutbox */
 
 /**
  * Append-only security audit log, and (Stage 4) the transactional outbox that forwards each event
@@ -20,13 +18,14 @@ export class EventStore {
 
   /**
    * @param {Database} db
+   * @param {AuditOutbox} outbox  The `outbox` table, drained by the audit client.
    * @param {((e: { userId: string|null, type: string, ip: string|null, meta: object|null }, at: number) => AuditEvent & { at: string })|null} toAuditEvent
    *   Maps a security event onto the shape forwarded to the audit service (`{ action, outcome, ... }`,
-   *   no `id`/`at` — this store adds those itself, `at` as the outbox row's own column so it is never
-   *   duplicated inside the JSON payload). Null when no audit service is configured.
+   *   the outbox adds `id` and `at` as columns). Null when no audit service is configured.
    */
-  constructor(db, toAuditEvent) {
+  constructor(db, outbox, toAuditEvent) {
     this.db = db;
+    this.outbox = outbox;
     this.toAuditEvent = toAuditEvent;
     const C = EventStore.COLUMNS;
     this.stmt = {
@@ -36,11 +35,7 @@ export class EventStore {
       scrub: db.prepare(`UPDATE events SET ip = NULL, meta = NULL WHERE user_id = ?`),
       outboxForget: db.prepare(`DELETE FROM outbox WHERE sent_at IS NOT NULL AND instr(payload, ?) > 0`),
       outboxScrub: db.prepare(`UPDATE outbox SET payload = json_remove(payload, '$.ip', '$.meta') WHERE sent_at IS NULL AND json_valid(payload) AND instr(payload, ?) > 0`),
-      outboxInsert: db.prepare(`INSERT INTO outbox (id, at, payload) VALUES (?, ?, ?)`),
-      outboxPending: db.prepare(`SELECT id, at, payload FROM outbox WHERE sent_at IS NULL ORDER BY at LIMIT ?`),
-      outboxCount: db.prepare(`SELECT COUNT(*) AS n FROM outbox WHERE sent_at IS NULL`),
       outboxDiscard: db.prepare(`DELETE FROM outbox WHERE sent_at IS NULL AND at < ?`),
-      outboxPurge: db.prepare(`DELETE FROM outbox WHERE sent_at IS NOT NULL AND sent_at < ?`),
     };
   }
 
@@ -51,10 +46,7 @@ export class EventStore {
   record({ userId = null, type, ip = null, meta = null }, now = Date.now()) {
     const insert = () => {
       this.stmt.insert.run(userId, type, ip, meta ? JSON.stringify(meta) : null, now);
-      if (!this.toAuditEvent) return;
-      // Clamped before it is stored: a row holds only what the audit service accepts, and always serializes.
-      const { at: _at, ...payload } = AuditClient.clamp(this.toAuditEvent({ userId, type, ip, meta }, now));
-      this.stmt.outboxInsert.run(randomUUID(), now, JSON.stringify(payload));
+      if (this.toAuditEvent) this.outbox.add(this.toAuditEvent({ userId, type, ip, meta }, now), now);
     };
     if (this.db.inTransaction) insert();
     else this.db.transaction(insert);
@@ -87,34 +79,6 @@ export class EventStore {
   }
 
   /**
-   * Outbox rows not yet sent, oldest first — an {@link import('@atc-web/atc-service-core/audit').OutboxSource}.
-   * @param {number} limit
-   */
-  outboxPending(limit) {
-    return /** @type {{ id: string, at: number, payload: string }[]} */ (this.stmt.outboxPending.all(limit));
-  }
-
-  /** Rows not yet sent. */
-  outboxCount() {
-    return Number(/** @type {{ n: number }} */ (this.stmt.outboxCount.get()).n);
-  }
-
-  /** @param {string[]} ids */
-  outboxMarkSent(ids) {
-    if (ids.length === 0) return;
-    const now = Date.now();
-    this.db.transaction(() => {
-      const stmt = this.db.prepare(`UPDATE outbox SET sent_at = ? WHERE id = ?`);
-      for (const id of ids) stmt.run(now, id);
-    });
-  }
-
-  /** Delete sent rows older than `retentionDays`. @param {number} retentionDays */
-  outboxPurge(retentionDays) {
-    return Number(this.stmt.outboxPurge.run(Date.now() - retentionDays * 86_400_000).changes);
-  }
-
-  /**
    * Only with forwarding off: delete rows older than `before`, sent or not (left from a time when an
    * audit service was configured). They follow the retention of the `events` rows they mirror, so an
    * outbox nobody drains stays bounded. With forwarding on an undelivered row is never deleted.
@@ -122,6 +86,6 @@ export class EventStore {
    */
   outboxDiscardIdle(before) {
     if (this.toAuditEvent) return 0;
-    return Number(this.stmt.outboxDiscard.run(before).changes) + Number(this.stmt.outboxPurge.run(before).changes);
+    return Number(this.stmt.outboxDiscard.run(before).changes) + this.outbox.purgeBefore(before);
   }
 }

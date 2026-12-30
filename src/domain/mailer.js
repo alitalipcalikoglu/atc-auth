@@ -1,3 +1,4 @@
+import { ResponseBody } from '@atc-web/atc-service-core/http';
 import { RequestContext } from '@atc-web/atc-service-core/request-context';
 
 /**
@@ -168,6 +169,7 @@ export class NotifyMailer extends Mailer {
 
   async verify() {
     const res = await this.#request('GET', '/health', undefined);
+    await ResponseBody.discard(res);
     if (!res.ok) throw new MailerError(`notify health returned ${res.status}`, { statusCode: res.status });
   }
 
@@ -180,9 +182,10 @@ export class NotifyMailer extends Mailer {
     // Every mail here is account mail: it must reach an address that unsubscribed from other mail or complained.
     const res = await this.#request('POST', '/v1/messages', { channel: 'email', template, to: [to], data, transactional: true });
     if (res.status !== 202 && res.status !== 200) {
-      const text = (await res.text().catch(() => '')).slice(0, 500);
+      const text = (await ResponseBody.snippet(res)).slice(0, 500);
       throw new MailerError(`notify responded ${res.status}${text ? `: ${text}` : ''}`, { statusCode: res.status });
     }
+    await ResponseBody.discard(res);
   }
 
   /**

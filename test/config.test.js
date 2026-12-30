@@ -35,6 +35,7 @@ test('Config: WEBHOOK_OUT_URL and WEBHOOK_OUT_API_KEY come together', () => {
   assert.equal(testConfig().webhookOut, null);
   assert.equal(testConfig({ WEBHOOK_OUT_URL: 'http://h:3009/', WEBHOOK_OUT_API_KEY: 'k' }).webhookOut?.url, 'http://h:3009');
   assert.throws(() => testConfig({ WEBHOOK_OUT_URL: 'http://h' }), ConfigError);
+  assert.throws(() => testConfig({ WEBHOOK_OUT_URL: 'http://h:3009', WEBHOOK_OUT_API_KEY: 'k', ALLOW_INSECURE_URLS: '', NOTIFY_URL: 'https://notify.test' }), /WEBHOOK_OUT_URL.*ALLOW_INSECURE_URLS/);
 });
 
 test('contract: outbound URLs must be https unless ALLOW_INSECURE_URLS=true; PORT 0 only for tests', () => {

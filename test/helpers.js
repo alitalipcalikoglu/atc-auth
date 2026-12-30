@@ -1,4 +1,5 @@
 import { generateKeyPairSync } from 'node:crypto';
+import { AuditOutbox } from '@atc-web/atc-service-core/audit';
 import { Config } from '../src/config.js';
 import { JwtSigner } from '../src/crypto/jwt.js';
 import { Database } from '../src/db.js';
@@ -60,6 +61,11 @@ export async function testSigner({ previousPublicPem = null, ttlSec = 900 } = {}
 
 export function testDb() {
   return new Database(':memory:');
+}
+
+/** The audit outbox as Application wires it. @param {Database} db */
+export function testOutbox(db) {
+  return new AuditOutbox(db, { table: 'outbox', retentionMs: 7 * 86_400_000 });
 }
 
 /** Silent pino-compatible logger. */
@@ -142,7 +148,7 @@ export async function testAuthService(envOverrides = {}, publisher = undefined, 
   const users = new UserStore(db);
   const sessions = new SessionStore(db);
   const tokens = new ActionTokenStore(db);
-  const events = new EventStore(db, AuditEvents.fromSecurityEvent);
+  const events = new EventStore(db, testOutbox(db), AuditEvents.fromSecurityEvent);
   const guard = new GuardStore(db);
   const now = () => clock.now;
   const mails = new MailQueue({

@@ -1,4 +1,6 @@
 import { Config } from './config.js';
+import { AuditClient, AuditOutbox } from '@atc-web/atc-service-core/audit';
+import { EventPublisher } from '@atc-web/atc-service-core/events';
 import { readServiceVersion } from '@atc-web/atc-service-core/fastify';
 import { Lifecycle } from '@atc-web/atc-service-core/lifecycle';
 import { AuditEvents } from './domain/audit-events.js';
@@ -21,8 +23,6 @@ import { GuardStore } from './store/guard-store.js';
 import { MailStore } from './store/mail-store.js';
 import { SessionStore } from './store/session-store.js';
 import { UserStore } from './store/user-store.js';
-import { AuditForwarder } from './events/audit-forwarder.js';
-import { EventPublisher } from './events/event-publisher.js';
 
 /**
  * Composition root: wires configuration, storage, crypto, domain, HTTP and maintenance,
@@ -37,12 +37,13 @@ export class Application {
     this.users = new UserStore(this.db);
     this.sessions = new SessionStore(this.db);
     this.tokens = new ActionTokenStore(this.db);
-    this.events = new EventStore(this.db, config.audit ? AuditEvents.fromSecurityEvent : null);
+    const outbox = new AuditOutbox(this.db, { table: 'outbox', retentionMs: config.auditOutboxRetentionDays * 86_400_000 });
+    this.events = new EventStore(this.db, outbox, config.audit ? AuditEvents.fromSecurityEvent : null);
     this.guard = new GuardStore(this.db);
     // Outbox mode, not buffered: a security event must survive a crash between the business
     // mutation that caused it and the network call that reports it — see EventStore.record and
     // docs/READINESS.md's Persistence section. Without AUDIT_URL no outbox row is written at all.
-    this.audit = new AuditForwarder({ target: config.audit, events: this.events, retentionDays: config.auditOutboxRetentionDays });
+    this.audit = new AuditClient({ target: config.audit, outbox });
     this.publisher = new EventPublisher({ source: 'atc-auth', target: config.webhookOut });
     this.jwt = JwtSigner.fromFiles({
       privateKeyPath: config.jwtPrivateKeyPath,

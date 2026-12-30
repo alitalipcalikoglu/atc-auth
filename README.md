@@ -172,7 +172,6 @@ Class-based; dependencies are injected through constructors, `src/application.js
 | `MailQueue`, `MailStore` | `src/domain/mail-queue.js`, `src/store/mail-store.js` | Durable background delivery of the link mails asked for by address |
 | `PasswordPolicy`, `AuthError`, `Mailer` → `NotifyMailer` | `src/domain/` | Rules, errors, outbound mail |
 | `AuthApi`, `ApiKeyAuth`, `Schemas`, `Views` | `src/http/` | Fastify routes and shapes |
-| `AuditForwarder`, `EventPublisher` | `src/events/` | Audit forwarding from the outbox; best-effort user events |
 | `Maintenance` | `src/maintenance.js` | Hourly retention purge |
 | `KeyGenerator` | `scripts/keygen.js` | Signing key pair |
 
@@ -184,7 +183,7 @@ Class-based; dependencies are injected through constructors, `src/application.js
 
 ## Events
 
-With `WEBHOOK_OUT_URL` set, the service publishes `auth.user.created`, `auth.user.disabled`, `auth.user.enabled`, `auth.user.anonymized` and `auth.user.deleted` with the user id only (no e-mail address). Best effort: unlike the audit trail, events wait in memory (at most 500; the oldest is dropped when full) and a crash before delivery loses them, which `events_publish_total{outcome="dropped"}` counts. See [examples/events.md](examples/events.md).
+With `WEBHOOK_OUT_URL` (https; http only with `ALLOW_INSECURE_URLS=true`) set, the service publishes `auth.user.created`, `auth.user.disabled`, `auth.user.enabled`, `auth.user.anonymized` and `auth.user.deleted` with the user id only (no e-mail address). Best effort: unlike the audit trail, events wait in memory (at most 500; the oldest is dropped when full) and a crash before delivery loses them, which `events_publish_total{outcome="dropped"}` counts. See [examples/events.md](examples/events.md).
 
 ## Audit events
 
