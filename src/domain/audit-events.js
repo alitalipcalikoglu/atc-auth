@@ -2,7 +2,7 @@
 
 /**
  * Maps the security events this service stores per user onto audit-service events: every event
- * becomes `auth.<type>`; attempts that did not succeed are `failure`, everything else `success`.
+ * becomes `atc-auth.<type>`; attempts that did not succeed are `failure`, everything else `success`.
  */
 export class AuditEvents {
   /** Event types recorded as failures. */

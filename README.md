@@ -70,7 +70,7 @@ Errors are JSON: `{ "error": { "code", "message", "details?" } }`. `423` and `42
 | DELETE | `/v1/users/:id/devices/:did` | Forget one device. |
 | GET | `/v1/users/:id/passkeys` | A user's passkeys (no public keys). |
 | DELETE | `/v1/users/:id/passkeys/:pkid` | Remove a passkey; the user is mailed. |
-| GET | `/v1/users/:id/events` | Audit log, newest first (`limit`, `before`). |
+| GET | `/v1/users/:id/events` | Audit log, newest first (`limit`, `cursor`). |
 | POST | `/v1/auth/login` | `{ email, password, deviceToken? }` → `{ user, tokens }`. With MFA on: `401 MFA_REQUIRED` with `details.mfaToken` (a valid `deviceToken` skips it). Forced change: `403 PASSWORD_CHANGE_REQUIRED` with `details.changeToken` once every factor passed. |
 | POST | `/v1/auth/login/mfa` | `{ mfaToken, code, rememberDevice? }` (TOTP or recovery code) → `{ user, tokens, deviceToken?, deviceTokenExpiresAt? }`. |
 | POST | `/v1/auth/login/passkey/options` | `{ mfaToken? }` → `{ options }` for `navigator.credentials.get`. With `mfaToken` the passkey is the second factor; without it passwordless (`PASSKEY_PASSWORDLESS`). |
