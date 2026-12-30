@@ -164,7 +164,7 @@ test('password flows: forgot, reset, change with X-Access-Token', async () => {
   res = await call('POST', '/v1/auth/login', { email: 'p@example.com', password: 'yet another strong one' });
   assert.equal(res.statusCode, 403);
   assert.equal((await call('PATCH', `/v1/users/${userId}`, {})).statusCode, 400, 'empty patch rejected');
-  assert.equal((await call('DELETE', `/v1/users/${userId}`)).statusCode, 204);
+  assert.equal((await call('DELETE', `/v1/users/${userId}`, undefined, { authorization: `Bearer ${ADMIN_KEY}` })).statusCode, 204);
   assert.equal((await call('GET', `/v1/users/${userId}`)).statusCode, 404);
 });
 
@@ -256,6 +256,18 @@ test('Stage 4: a read-only key cannot register, update or delete a user, but can
 
   res = await app.inject({ method: 'GET', url: `/v1/users/${user.id}`, headers: readAuth });
   assert.equal(res.statusCode, 200, 'reading is still allowed');
+});
+
+test('erasing an account needs the admin role: a readwrite key, such as the one a gateway adds to anonymous requests, is refused', async () => {
+  const admin = { authorization: `Bearer ${ADMIN_KEY}` };
+  for (const [method, path] of /** @type {[any, string][]} */ ([['POST', '/anonymize'], ['DELETE', '']])) {
+    const email = `erase-${method.toLowerCase()}-${Date.now()}@example.com`;
+    const { user } = (await call('POST', '/v1/users', { email, password: GOOD_PASSWORD })).json();
+    const res = await call(method, `/v1/users/${user.id}${path}`);
+    assert.deepEqual([res.statusCode, res.json().error?.code, t.users.byId(user.id)?.email], [403, 'FORBIDDEN', email]);
+    assert.equal((await call(method, `/v1/users/${user.id}${path}`, undefined, admin)).statusCode, 204);
+    assert.notEqual(t.users.byId(user.id)?.email, email);
+  }
 });
 
 test('MFA over HTTP: setup and enable with X-Access-Token, MFA_REQUIRED at login, second step, admin reset', async () => {

@@ -163,7 +163,7 @@ the key's own RFC 7638 thumbprint; `JWT_PREVIOUS_PUBLIC_KEY_PATH` lets a rotated
 tokens keep verifying during the overlap window while new tokens are signed with the current key.
 API keys (`id:secret[:role[:proxy]]`) compared in constant time. Stage 4 narrowed two things that
 were previously unconditional for any valid key: a `role` (`read`/`write`/`readwrite`/`admin`, default
-`readwrite`) gates the administration routes (`write`; `admin` for unlock, MFA reset and the PATCH fields
+`readwrite`) gates the administration routes (`write`; `admin` for delete, anonymize, unlock, MFA reset and the PATCH fields
 `email`, `mustChangePassword`, `password`) — every other route needs no particular role, since it proxies an end user's own action rather than being
 back-office administration; and `X-Client-IP` is now trusted only from a key carrying the `proxy`
 flag (`ApiKeyAuth.isProxyTrusted`) — every other key gets the socket's own peer address regardless

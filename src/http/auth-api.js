@@ -224,12 +224,13 @@ export class AuthApi {
 
     api.get('/users/:id/export', { schema: { params: Schemas.idParams } }, async (request) => s.exportUser(/** @type {{ id: string }} */ (request.params).id));
 
-    api.post('/users/:id/anonymize', { config: { idempotent: true }, schema: { params: Schemas.idParams }, preValidation: ApiKeyAuth.require('write') }, async (request, reply) => {
+    // Neither can be undone, so a key that serves end users (a gateway's, a backend's) is not enough for them.
+    api.post('/users/:id/anonymize', { config: { idempotent: true }, schema: { params: Schemas.idParams }, preValidation: ApiKeyAuth.require('admin') }, async (request, reply) => {
       await s.anonymize(/** @type {{ id: string }} */ (request.params).id, ctx(request));
       return reply.code(204).send();
     });
 
-    api.delete('/users/:id', { schema: { params: Schemas.idParams }, preValidation: ApiKeyAuth.require('write') }, async (request, reply) => {
+    api.delete('/users/:id', { schema: { params: Schemas.idParams }, preValidation: ApiKeyAuth.require('admin') }, async (request, reply) => {
       s.deleteUser(/** @type {{ id: string }} */ (request.params).id, ctx(request));
       return reply.code(204).send();
     });

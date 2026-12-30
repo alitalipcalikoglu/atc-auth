@@ -282,7 +282,7 @@ paths:
     delete:
       operationId: atc-auth.users.delete
       summary: Delete a user
-      description: Requires an API key with the `write` role.
+      description: Requires an API key with the `admin` role.
       tags: [Users]
       x-stack-visibility: authenticated
       responses:
@@ -852,7 +852,7 @@ paths:
         - $ref: '#/components/parameters/IdempotencyKeyHeader'
       summary: Erase the person, keep the account row (irreversible)
       description: >-
-        Requires an API key with the `write` role. The address becomes `anonymized-<id>-<random>@anonymized.invalid`,
+        Requires an API key with the `admin` role. The address becomes `anonymized-<id>-<random>@anonymized.invalid`,
         the name, password, sessions, tokens, queued mails and stored `Idempotency-Key` answers are removed, the
         account is disabled and the addresses and details recorded in the user's events are cleared. The id stays, so events and references in other services still resolve.
       tags: [Users]
@@ -1200,9 +1200,9 @@ components:
       description: >-
         `Authorization: Bearer <API key>`. Keys are `id:secret[:role[:proxy]]`; `role` is
         `read`/`write`/`readwrite`/`admin` (missing role defaults to `readwrite`). Back-office
-        mutations (`POST /v1/users`, `PATCH /v1/users/{id}`, `POST /v1/users/{id}/anonymize`,
-        `DELETE /v1/users/{id}`, session/device/passkey revocation) require the `write`
-        role (or `readwrite`/`admin`); `POST /v1/users/{id}/unlock`, `DELETE /v1/users/{id}/mfa` and the
+        mutations (`POST /v1/users`, `PATCH /v1/users/{id}`, session/device/passkey revocation) require the `write`
+        role (or `readwrite`/`admin`); `DELETE /v1/users/{id}`, `POST /v1/users/{id}/anonymize`,
+        `POST /v1/users/{id}/unlock`, `DELETE /v1/users/{id}/mfa` and the
         `email` / `mustChangePassword` / `password` fields of the PATCH require `admin`. Every other `/v1/*` route and `/metrics`
         accept any valid key regardless of role; this sub-scoping is noted per-operation since a
         single Bearer scheme cannot express it structurally.

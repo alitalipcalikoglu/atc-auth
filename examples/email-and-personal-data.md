@@ -21,10 +21,10 @@ An operator can set it directly: `PATCH /v1/users/:id { "email": "..." }` (an `a
 
 ```bash
 curl -s -H "authorization: Bearer $KEY" $AUTH/v1/users/$ID/export      # profile, sessions, events with their addresses
-curl -s -X POST -H "authorization: Bearer $KEY" $AUTH/v1/users/$ID/anonymize   # 204, irreversible
+curl -s -X POST -H "authorization: Bearer $KEY" $AUTH/v1/users/$ID/anonymize   # 204, irreversible; an admin key, readwrite answers 403
 ```
 
-Anonymizing keeps the row and its id (events and other services still resolve it) but removes the person: the address becomes `anonymized-<id>-<random>@anonymized.invalid`, the name, password, sessions, one-time links (with the new address of a pending change), queued mails, known devices and stored `Idempotency-Key` answers go, the account is disabled and the addresses and details in its events are cleared, also in audit events not yet forwarded. It publishes `auth.user.anonymized` (see [events](events.md)). `DELETE /v1/users/:id` removes the row and all of that too, but the security events stay with their addresses until `EVENT_RETENTION_DAYS`; anonymize first when they must go at once.
+Anonymizing keeps the row and its id (events and other services still resolve it) but removes the person: the address becomes `anonymized-<id>-<random>@anonymized.invalid`, the name, password, sessions, one-time links (with the new address of a pending change), queued mails, known devices and stored `Idempotency-Key` answers go, the account is disabled and the addresses and details in its events are cleared, also in audit events not yet forwarded. It publishes `auth.user.anonymized` (see [events](events.md)). `DELETE /v1/users/:id` (also `admin`) removes the row and all of that too, but the security events stay with their addresses until `EVENT_RETENTION_DAYS`; anonymize first when they must go at once.
 
 Pitfalls:
 - Anonymizing does not reach other services (orders, payments, support tools): subscribe to `auth.user.anonymized` and erase there too. atc-payments has its own anonymize endpoint for customer data.
