@@ -55,8 +55,10 @@ test('email change: proven with the password, confirmed from the new mailbox, ol
   await assert.rejects(t.service.requestEmailChange({ email: 'old@example.com', password: GOOD_PASSWORD, newEmail: 'OLD@example.com' }, ctx), code('INVALID_ARGUMENT'));
   const before = t.mailer.sent.length;
   await t.service.requestEmailChange({ email: 'old@example.com', password: GOOD_PASSWORD, newEmail: 'taken@example.com' }, ctx);
+  await t.mails.idle();
   assert.equal(t.mailer.sent.length, before, 'no mail and no error for an address in use');
   await t.service.requestEmailChange({ email: 'old@example.com', password: GOOD_PASSWORD, newEmail: 'New@Example.com' }, ctx);
+  await t.mails.idle();
   const mail = t.mailer.sent.at(-1);
   assert.deepEqual([mail?.kind, mail?.to], ['change', 'new@example.com']);
   assert.equal(t.users.byId(user.id)?.email, 'old@example.com', 'nothing changes before the link is used');
@@ -66,10 +68,10 @@ test('email change: proven with the password, confirmed from the new mailbox, ol
   await assert.rejects(t.service.confirmEmailChange(t.mailer.lastToken('change'), ctx), code('INVALID_TOKEN'), 'single use');
   assert.ok((await t.service.login({ email: 'new@example.com', password: GOOD_PASSWORD }, ctx)).tokens.accessToken);
   await assert.rejects(t.service.login({ email: 'old@example.com', password: GOOD_PASSWORD }, ctx), code('INVALID_CREDENTIALS'));
-  const admin = await t.service.adminSetEmail(user.id, 'admin-set@example.com', ctx);
+  const admin = await t.service.adminPatch(user.id, { email: 'admin-set@example.com' }, ctx);
   assert.deepEqual([admin.email, admin.email_verified_at], ['admin-set@example.com', null]);
   assert.equal(t.mailer.sent.at(-1)?.kind, 'verify');
-  await assert.rejects(t.service.adminSetEmail(user.id, 'taken@example.com', ctx), code('EMAIL_TAKEN'));
+  await assert.rejects(t.service.adminPatch(user.id, { email: 'taken@example.com' }, ctx), code('EMAIL_TAKEN'));
 });
 
 test('personal data: export lists what is stored; anonymize erases the person but keeps the row and its id', async () => {

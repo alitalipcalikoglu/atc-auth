@@ -32,7 +32,7 @@ authcurl -X PATCH $AUTH/v1/users/usr_mgx1k2ab… -d '{ "name": "Ali T." }'
 authcurl -X PATCH $AUTH/v1/users/usr_mgx1k2ab… -d '{ "status": "disabled" }'
 ```
 
-Disabling revokes every session at once; further logins answer `403 ACCOUNT_DISABLED`, refreshes fail, introspection reports `ACCOUNT_DISABLED`. `{ "status": "active" }` re-enables. An empty patch is `400`.
+Disabling revokes every session and every outstanding link and token at once (re-enabling does not bring them back); further logins answer `403 ACCOUNT_DISABLED`, refreshes fail, introspection reports `ACCOUNT_DISABLED`. `{ "status": "active" }` re-enables. An empty patch is `400`.
 
 ## Delete
 
@@ -40,7 +40,7 @@ Disabling revokes every session at once; further logins answer `403 ACCOUNT_DISA
 authcurl -X DELETE $AUTH/v1/users/usr_mgx1k2ab…
 ```
 
-`204`. Hard delete: sessions and pending tokens go with the user; the audit events keep the user id for the retention period.
+`204`. Hard delete: sessions, pending tokens, queued mails and stored `Idempotency-Key` answers go with the user; the audit events keep the user id for the retention period.
 
 ## Sessions
 

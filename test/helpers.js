@@ -130,6 +130,8 @@ export async function testAuthService(envOverrides = {}, publisher = undefined, 
   const { SessionStore } = await import('../src/store/session-store.js');
   const { ActionTokenStore } = await import('../src/store/action-token-store.js');
   const { EventStore } = await import('../src/store/event-store.js');
+  const { MailQueue } = await import('../src/domain/mail-queue.js');
+  const { MailStore } = await import('../src/store/mail-store.js');
   const { GuardStore } = await import('../src/store/guard-store.js');
   const { SecretBox } = await import('@atc-web/atc-service-core/secrets');
   const config = testConfig(envOverrides);
@@ -142,26 +144,35 @@ export async function testAuthService(envOverrides = {}, publisher = undefined, 
   const tokens = new ActionTokenStore(db);
   const events = new EventStore(db, AuditEvents.fromSecurityEvent);
   const guard = new GuardStore(db);
+  const now = () => clock.now;
+  const mails = new MailQueue({
+    db, mails: new MailStore(db), users, tokens, events, mailer, log: silentLog, now,
+    options: {
+      verifyTtlMs: config.verifyTokenTtlMin * 60_000,
+      resetTtlMs: config.resetTokenTtlMin * 60_000,
+      resendCooldownMs: config.resendCooldownSec * 1000,
+      verifyUrlTemplate: config.verifyUrlTemplate,
+      resetUrlTemplate: config.resetUrlTemplate,
+      changeEmailUrlTemplate: config.changeEmailUrlTemplate,
+    },
+  });
+  mails.start();
   const service = new AuthService({
     db, users, sessions, tokens, events, guard, publisher,
     mfaBox: config.mfaSecretsKey ? new SecretBox(config.mfaSecretsKey) : null, breach: extra.breach ?? null,
     hasher: new PasswordHasher({ logN: config.scryptLogN }),
     policy: new PasswordPolicy({ minLength: config.passwordMinLength }),
-    jwt: signer, mailer, log: silentLog,
+    jwt: signer, mailer, mails, log: silentLog,
     options: {
       refreshTtlMs: config.refreshTokenTtlDays * 86_400_000,
       verifyTtlMs: config.verifyTokenTtlMin * 60_000,
-      resetTtlMs: config.resetTokenTtlMin * 60_000,
       loginMaxFailures: config.loginMaxFailures,
       loginMaxFailuresTotal: config.loginMaxFailuresTotal,
       maxSessions: config.maxSessions,
       newDeviceEmail: config.newDeviceEmail,
-      changeEmailUrlTemplate: config.changeEmailUrlTemplate,
       lockoutMs: config.loginLockoutMin * 60_000,
       loginRequiresVerifiedEmail: config.loginRequiresVerifiedEmail,
-      resendCooldownMs: config.resendCooldownSec * 1000,
       verifyUrlTemplate: config.verifyUrlTemplate,
-      resetUrlTemplate: config.resetUrlTemplate,
       passwordHistory: config.passwordHistory,
       mfaChallengeTtlMs: config.mfaChallengeTtlSec * 1000,
       mfaIssuer: config.appName,
@@ -173,9 +184,9 @@ export async function testAuthService(envOverrides = {}, publisher = undefined, 
       passkeyPasswordless: config.passkeyPasswordless,
       passkeyChallengeTtlMs: config.passkeyChallengeTtlSec * 1000,
     },
-    now: () => clock.now,
+    now,
   });
-  return { service, config, db, signer, mailer, clock, users, sessions, tokens, events, guard };
+  return { service, config, db, signer, mailer, mails, clock, users, sessions, tokens, events, guard };
 }
 
 export const ctx = { ip: '203.0.113.9', userAgent: 'test-agent' };

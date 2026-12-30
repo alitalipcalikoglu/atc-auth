@@ -105,7 +105,8 @@ test('password history: the current and the last N passwords cannot come back', 
   await change('fourth horse battery staple', GOOD_PASSWORD); // four back: allowed with a history of 3
   const off = await testAuthService({ PASSWORD_HISTORY: '0', LOGIN_REQUIRES_VERIFIED_EMAIL: 'false' });
   const { user: u } = await off.service.register({ email: 'o@example.com', password: GOOD_PASSWORD }, ctx);
-  await off.service.changePassword({ userId: u.id, sessionId: 'x', currentPassword: GOOD_PASSWORD, newPassword: GOOD_PASSWORD }, ctx);
+  const open = (await off.service.login({ email: 'o@example.com', password: GOOD_PASSWORD }, ctx)).tokens.sessionId;
+  await off.service.changePassword({ userId: u.id, sessionId: open, currentPassword: GOOD_PASSWORD, newPassword: GOOD_PASSWORD }, ctx);
 });
 
 test('breach check: k-anonymity range lookup, a hit is refused, an outage lets the password through', async () => {

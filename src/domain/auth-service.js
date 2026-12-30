@@ -4,8 +4,9 @@ import { Totp } from '../crypto/totp.js';
 import { Cose, WebAuthn, WebAuthnError } from '../crypto/webauthn.js';
 import { MfaStore } from '../store/mfa-store.js';
 import { PasskeyStore } from '../store/passkey-store.js';
+import { ReplayStore } from '../store/replay-store.js';
 import { UserStore } from '../store/user-store.js';
-import { AuthError } from './errors.js';
+import { AuthError, StaleAccount } from './errors.js';
 
 /** @typedef {import('../types.js').UserRow} UserRow */
 /** @typedef {import('../types.js').SessionRow} SessionRow */
@@ -60,17 +61,13 @@ import { AuthError } from './errors.js';
  * @typedef {object} AuthServiceOptions
  * @property {number} refreshTtlMs
  * @property {number} verifyTtlMs
- * @property {number} resetTtlMs
  * @property {number} loginMaxFailures        Per account and client address.
  * @property {number} loginMaxFailuresTotal   Per account over every address.
  * @property {number} maxSessions             0 = unlimited.
  * @property {boolean} newDeviceEmail
- * @property {string} changeEmailUrlTemplate
  * @property {number} lockoutMs
  * @property {boolean} loginRequiresVerifiedEmail
- * @property {number} resendCooldownMs
  * @property {string} verifyUrlTemplate
- * @property {string} resetUrlTemplate
  * @property {number} [passwordHistory]    Earlier passwords a new one may not repeat (0 = off).
  * @property {number} [mfaChallengeTtlMs]  Time between the password step and the code at sign-in.
  * @property {string} [mfaIssuer]          Shown in authenticator apps.
@@ -87,6 +84,12 @@ import { AuthError } from './errors.js';
 /**
  * All authentication use-cases. Stores are synchronous SQLite wrappers; hashing, signing
  * and mail are async. Every state change is written to the audit log.
+ *
+ * Two rules hold for every method that waits (hashing, breach lookup) between reading an account and
+ * writing to it. It runs through `#onCurrent` and calls `#assertCurrent` first inside the writing
+ * transaction, so a decision made on an old password hash, status, address or MFA state is never
+ * written: the method starts over on the account as it is now. And every change to a password, an
+ * address, MFA or the right to sign in calls `#credentialsChanged` in that same transaction.
  */
 export class AuthService {
   /**
@@ -101,18 +104,21 @@ export class AuthService {
    * @param {PasswordPolicy} deps.policy
    * @param {JwtSigner} deps.jwt
    * @param {Mailer} deps.mailer
+   * @param {import('./mail-queue.js').MailQueue} deps.mails  Link mails asked for by address.
    * @param {Logger} deps.log
    * @param {AuthServiceOptions} deps.options
    * @param {{ publish: (type: string, data?: unknown) => boolean }} [deps.publisher]  Domain events for webhook-out; ids only, no personal data.
    * @param {MfaStore} [deps.mfa]
    * @param {PasskeyStore} [deps.passkeys]
+   * @param {ReplayStore} [deps.replays]
    * @param {{ seal: (text: string) => string, open: (sealed: string) => string }|null} [deps.mfaBox]  Seals TOTP secrets; null = MFA unavailable.
    * @param {{ count: (password: string) => Promise<number|null> }|null} [deps.breach]  Optional breached-password check.
    * @param {() => number} [deps.now]
    */
-  constructor({ db, users, sessions, tokens, events, guard, hasher, policy, jwt, mailer, log, options, publisher, mfa, passkeys, mfaBox = null, breach = null, now = Date.now }) {
+  constructor({ db, users, sessions, tokens, events, guard, hasher, policy, jwt, mailer, mails, log, options, publisher, mfa, passkeys, replays, mfaBox = null, breach = null, now = Date.now }) {
     this.mfa = mfa ?? new MfaStore(db);
     this.passkeys = passkeys ?? new PasskeyStore(db);
+    this.replays = replays ?? new ReplayStore(db);
     this.mfaBox = mfaBox;
     this.breach = breach;
     this.db = db;
@@ -126,6 +132,7 @@ export class AuthService {
     this.policy = policy;
     this.jwt = jwt;
     this.mailer = mailer;
+    this.mails = mails;
     this.log = log;
     this.options = options;
     this.now = now;
@@ -169,7 +176,8 @@ export class AuthService {
     const now = this.now();
     const userId = this.db.transaction(() => {
       const row = this.tokens.consume(token, 'verify_email', now);
-      if (!row) throw new AuthError('INVALID_TOKEN', 'verification link is invalid or expired');
+      // The link proves the mailbox it was sent to, nothing else.
+      if (!row || row.payload !== this.users.byId(row.user_id)?.email) throw new AuthError('INVALID_TOKEN', 'verification link is invalid or expired');
       this.users.markVerified(row.user_id, now);
       this.events.record({ userId: row.user_id, type: 'email.verified', ip: ctx.ip }, now);
       return row.user_id;
@@ -178,18 +186,14 @@ export class AuthService {
   }
 
   /**
-   * Re-send the verification mail. Silent when the email is unknown, already verified, or inside
-   * the per-user cooldown, so the response never reveals whether an account exists.
+   * Re-send the verification mail. The mail is queued whatever the address is; whether an account
+   * exists, is already verified or is inside the per-user cooldown is only looked at afterwards by
+   * the queue, so neither the answer nor its time reveals it.
    * @param {string} email
    * @param {Ctx} ctx
-   * @returns {Promise<void>}
    */
-  async resendVerification(email, ctx) {
-    const user = this.users.byEmail(email);
-    if (!user) return;
-    if (user.email_verified_at || this.#resendThrottled(user.id, 'verify_email')) return;
-    this.events.record({ userId: user.id, type: 'email.verification_resent', ip: ctx.ip }, this.now());
-    await this.#sendVerification(user);
+  resendVerification(email, ctx) {
+    this.mails.request({ kind: 'verify_email', email: UserStore.normalizeEmail(email), ip: ctx.ip });
   }
 
   // ---------------------------------------------------------------- login & sessions
@@ -204,27 +208,25 @@ export class AuthService {
    * @param {Ctx} ctx
    * @returns {Promise<SignIn>}
    */
-  async login(input, ctx) {
-    const now = this.now();
-    const found = this.users.byEmail(input.email);
+  login(input, ctx) {
+    return this.#onCurrent(() => this.users.byEmail(input.email), (found) => this.#passwordStep(found, input, ctx));
+  }
+
+  /** @param {UserRow|undefined} found @param {{ email: string, password: string, deviceToken?: string }} input @param {Ctx} ctx @returns {Promise<SignIn>} */
+  async #passwordStep(found, input, ctx) {
     // Hash even when the user is missing so response time does not reveal existence.
     const user = await this.#verifyCredentials(found, input.password, ctx);
-    if (user.status === 'disabled') {
-      this.events.record({ userId: user.id, type: 'login.failed', ip: ctx.ip, meta: { reason: 'disabled' } }, now);
-      throw new AuthError('ACCOUNT_DISABLED', 'account is disabled');
-    }
-    if (this.options.loginRequiresVerifiedEmail && !user.email_verified_at) {
-      this.events.record({ userId: user.id, type: 'login.failed', ip: ctx.ip, meta: { reason: 'unverified' } }, now);
-      throw new AuthError('EMAIL_NOT_VERIFIED', 'verify your email before signing in');
-    }
+    this.#assertMaySignIn(user, ctx);
     // The rehash (needs the async hasher) happens before the transaction; everything else that
     // must commit together as one unit — success accounting, the new session, its audit event — is
     // synchronous and goes inside it.
     const rehash = this.hasher.needsRehash(user.password_hash) ? await this.hasher.hash(input.password) : null;
+    const now = this.now();
     if (user.mfa_enabled_at !== null) {
       const device = input.deviceToken ? this.mfa.deviceByToken(input.deviceToken, now) : undefined;
       if (device && device.user_id === user.id) {
         this.db.transaction(() => {
+          this.#assertCurrent(user);
           this.mfa.touchDevice(device.id, ctx.ip, now);
           this.events.record({ userId: user.id, type: 'login.mfa_skipped', ip: ctx.ip, meta: { deviceId: device.id } }, now);
         });
@@ -232,7 +234,8 @@ export class AuthService {
       }
       const ttl = this.options.mfaChallengeTtlMs ?? 300_000;
       const mfaToken = this.db.transaction(() => {
-        if (rehash) this.users.setPassword(user.id, rehash, now);
+        this.#assertCurrent(user);
+        if (rehash) this.users.rehash(user.id, user.password_hash, rehash);
         this.events.record({ userId: user.id, type: 'login.mfa_required', ip: ctx.ip }, now);
         return this.mfa.createChallenge(user.id, ttl, now);
       });
@@ -256,12 +259,8 @@ export class AuthService {
     if (!challenge) throw new AuthError('INVALID_TOKEN', 'sign-in step expired; start again with the password');
     const user = this.#requireUser(challenge.user_id);
     const addr = ctx.ip ?? 'unknown';
-    const lockedUntil = Math.max(user.locked_until ?? 0, this.guard.lockedUntil(user.id, addr, now) ?? 0);
-    if (lockedUntil > now) {
-      this.events.record({ userId: user.id, type: 'login.mfa_failed', ip: ctx.ip, meta: { reason: 'locked' } }, now);
-      throw new AuthError('ACCOUNT_LOCKED', 'too many failed attempts, try again later', { retryAfterSec: Math.ceil((lockedUntil - now) / 1000) });
-    }
-    if (user.status === 'disabled') throw new AuthError('ACCOUNT_DISABLED', 'account is disabled');
+    this.#assertNotLocked(user, ctx, 'login.mfa_failed');
+    this.#assertMaySignIn(user, ctx);
     const method = this.#checkSecondFactor(user.id, input.code, now);
     if (!method) {
       this.db.transaction(() => {
@@ -283,16 +282,20 @@ export class AuthService {
   /**
    * The session part of a sign-in (shared by the password-only, the MFA and the passkey paths). A
    * forced password change is answered here, after every factor, with a short-lived change token.
+   * Every path passes the same gate (`#assertMaySignIn`), and the session is only written while the
+   * account is still the one the factors were checked against.
    * @param {UserRow} user @param {Ctx} ctx @param {string|null} rehash
    * @param {{ method: string, remember?: boolean }} how  `method` goes into the audit event; `remember` issues a device token.
    * @returns {Promise<SignIn>}
    */
   async #startSession(user, ctx, rehash, how) {
+    this.#assertMaySignIn(user, ctx);
     const now = this.now();
     if (user.must_change_password) {
       const ttl = this.options.changeTokenTtlMs ?? 600_000;
       const changeToken = this.db.transaction(() => {
-        if (rehash) this.users.setPassword(user.id, rehash, now);
+        this.#assertCurrent(user);
+        if (rehash) this.users.rehash(user.id, user.password_hash, rehash);
         this.events.record({ userId: user.id, type: 'login.password_change_required', ip: ctx.ip }, now);
         return this.tokens.issue({ userId: user.id, purpose: 'change_password', ttlMs: ttl }, now);
       });
@@ -301,10 +304,11 @@ export class AuthService {
     const device = createHash('sha256').update(ctx.userAgent ?? '').digest('hex').slice(0, 24);
     const rememberMs = how.remember ? this.options.mfaRememberMs ?? 0 : 0;
     const { session, refreshToken, newDevice, remembered } = this.db.transaction(() => {
+      this.#assertCurrent(user);
       // The only place failure counters are cleared: every factor the account requires has passed.
       this.users.recordLoginSuccess(user.id, now);
       this.guard.clear(user.id, ctx.ip ?? 'unknown');
-      if (rehash) this.users.setPassword(user.id, rehash, now);
+      if (rehash) this.users.rehash(user.id, user.password_hash, rehash);
       const created = this.sessions.create({ userId: user.id, ttlMs: this.options.refreshTtlMs, ip: ctx.ip, userAgent: ctx.userAgent }, now);
       this.events.record({ userId: user.id, type: 'login.succeeded', ip: ctx.ip, meta: { sessionId: created.session.id, method: how.method } }, now);
       /** @type {{ token: string, expiresAt: number }|undefined} */
@@ -324,11 +328,12 @@ export class AuthService {
       if (isNew) this.events.record({ userId: user.id, type: 'login.new_device', ip: ctx.ip, meta: { sessionId: created.session.id } }, now);
       return { ...created, newDevice: isNew, remembered: rememberedDevice };
     });
+    const fresh = this.#requireUser(user.id);
+    const tokens = await this.#tokenPair(fresh, session, refreshToken);
     if (newDevice && this.options.newDeviceEmail) {
       try { await this.mailer.sendNotice({ to: user.email, name: user.name, kind: 'new_device', details: { ip: ctx.ip ?? '', userAgent: (ctx.userAgent ?? '').slice(0, 120) } }); } catch (err) { this.log.error({ err, userId: user.id }, 'new device notice failed'); }
     }
-    const fresh = this.#requireUser(user.id);
-    return { user: fresh, tokens: await this.#tokenPair(fresh, session, refreshToken), ...(remembered ? { device: remembered } : {}) };
+    return { user: fresh, tokens, ...(remembered ? { device: remembered } : {}) };
   }
 
   /**
@@ -453,134 +458,119 @@ export class AuthService {
   // ---------------------------------------------------------------- passwords
 
   /**
-   * Always resolves, whether or not the email exists.
+   * Queue a reset link. Always the same work and the same answer: the queue looks the account up
+   * afterwards (see {@link resendVerification}).
    * @param {string} email
    * @param {Ctx} ctx
    */
-  async forgotPassword(email, ctx) {
-    const user = this.users.byEmail(email);
-    if (!user || user.status === 'disabled' || this.#resendThrottled(user.id, 'reset_password')) return;
-    const now = this.now();
-    const token = this.db.transaction(() => {
-      const t = this.tokens.issue({ userId: user.id, purpose: 'reset_password', ttlMs: this.options.resetTtlMs }, now);
-      this.events.record({ userId: user.id, type: 'password.reset_requested', ip: ctx.ip }, now);
-      return t;
-    });
-    try {
-      await this.mailer.sendPasswordReset({
-        to: user.email, name: user.name, url: this.options.resetUrlTemplate.replace('{token}', encodeURIComponent(token)),
-        expiresInMinutes: Math.round(this.options.resetTtlMs / 60_000), requestIp: ctx.ip,
-      });
-    } catch (err) {
-      this.log.error({ err, userId: user.id }, 'password reset email failed');
-    }
+  forgotPassword(email, ctx) {
+    this.mails.request({ kind: 'reset_password', email: UserStore.normalizeEmail(email), ip: ctx.ip });
   }
 
   /**
+   * Set a new password with the mailed link; proves the mailbox, signs out everywhere.
    * @param {{ token: string, password: string }} input
    * @param {Ctx} ctx
    * @returns {Promise<UserRow>}
    */
-  async resetPassword(input, ctx) {
-    // Validate the new password before the token is spent, so a typo does not burn the link.
-    const peek = this.tokens.peek(input.token, 'reset_password', this.now());
-    if (!peek) throw new AuthError('INVALID_TOKEN', 'reset link is invalid or expired');
-    const user = this.#requireUser(peek.user_id);
-    if (user.status === 'disabled') {
-      this.events.record({ userId: user.id, type: 'password.reset_failed', ip: ctx.ip, meta: { reason: 'disabled' } }, this.now());
-      throw new AuthError('ACCOUNT_DISABLED', 'account is disabled');
-    }
-    await this.#assertNewPassword(input.password, { email: user.email, user });
-    const hash = await this.hasher.hash(input.password);
-    const now = this.now();
-    this.db.transaction(() => {
-      if (!this.tokens.consume(input.token, 'reset_password', now)) throw new AuthError('INVALID_TOKEN', 'reset link is invalid or expired');
-      this.mfa.rememberPassword(user.id, user.password_hash, this.options.passwordHistory ?? 0, now);
-      this.users.setPassword(user.id, hash, now);
-      this.users.setMustChangePassword(user.id, false, now); // a forced change is satisfied by a reset too
+  resetPassword(input, ctx) {
+    return this.#passwordByToken({ purpose: 'reset_password', token: input.token, password: input.password, invalid: 'reset link is invalid or expired' }, (user, now) => {
       this.users.markVerified(user.id, now); // proved control of the mailbox
-      this.sessions.revokeAllForUser(user.id, now);
-      this.mfa.forgetAllDevices(user.id);
       this.events.record({ userId: user.id, type: 'password.reset', ip: ctx.ip }, now);
     });
-    return this.#requireUser(user.id);
   }
 
   /**
    * Change password with the current one; revokes every other session and forgets remembered devices.
    * @param {{ userId: string, sessionId: string, currentPassword: string, newPassword: string }} input
    * @param {Ctx} ctx
+   * @returns {Promise<void>}
    */
-  async changePassword(input, ctx) {
-    const user = this.#requireUser(input.userId);
-    await this.#verifyCredentials(user, input.currentPassword, ctx, { failedEvent: 'password.change_failed' });
-    await this.#assertNewPassword(input.newPassword, { email: user.email, user });
-    const hash = await this.hasher.hash(input.newPassword);
-    const now = this.now();
-    this.db.transaction(() => {
-      this.mfa.rememberPassword(user.id, user.password_hash, this.options.passwordHistory ?? 0, now);
-      this.users.setPassword(user.id, hash, now);
-      this.users.setMustChangePassword(user.id, false, now);
-      for (const s of this.sessions.activeForUser(user.id, now)) {
-        if (s.id !== input.sessionId) this.sessions.revoke(s.id, now);
-      }
-      this.mfa.forgetAllDevices(user.id);
-      this.events.record({ userId: user.id, type: 'password.changed', ip: ctx.ip }, now);
+  changePassword(input, ctx) {
+    return this.#onCurrent(() => this.#requireUser(input.userId), async (user) => {
+      await this.#verifyCredentials(user, input.currentPassword, ctx, { failedEvent: 'password.change_failed' });
+      await this.#assertNewPassword(input.newPassword, { email: user.email, user });
+      const hash = await this.hasher.hash(input.newPassword);
+      const now = this.now();
+      this.db.transaction(() => {
+        this.#assertCurrent(user);
+        // Signed out everywhere while the hashes ran: that decision stands.
+        const own = this.sessions.byId(input.sessionId);
+        if (!own || own.user_id !== user.id || own.revoked_at !== null) throw new AuthError('INVALID_TOKEN', 'session has been revoked');
+        this.#replacePassword(user, hash, now);
+        this.#credentialsChanged(user.id, { sessions: 'others', sessionId: own.id }, now);
+        this.events.record({ userId: user.id, type: 'password.changed', ip: ctx.ip }, now);
+      });
     });
   }
 
   /**
    * The forced change: the token from `PASSWORD_CHANGE_REQUIRED` and the new password. Clears the
-   * requirement; the user then signs in normally. The password is validated before the token is spent.
+   * requirement; the user then signs in normally.
    * @param {{ changeToken: string, newPassword: string }} input @param {Ctx} ctx
    * @returns {Promise<UserRow>}
    */
-  async changePasswordWithToken(input, ctx) {
-    const peek = this.tokens.peek(input.changeToken, 'change_password', this.now());
-    if (!peek) throw new AuthError('INVALID_TOKEN', 'change token is invalid or expired; sign in again');
-    const user = this.#requireUser(peek.user_id);
-    if (user.status === 'disabled') throw new AuthError('ACCOUNT_DISABLED', 'account is disabled');
-    await this.#assertNewPassword(input.newPassword, { email: user.email, user });
-    const hash = await this.hasher.hash(input.newPassword);
-    const now = this.now();
-    this.db.transaction(() => {
-      if (!this.tokens.consume(input.changeToken, 'change_password', now)) throw new AuthError('INVALID_TOKEN', 'change token is invalid or expired; sign in again');
-      this.mfa.rememberPassword(user.id, user.password_hash, this.options.passwordHistory ?? 0, now);
-      this.users.setPassword(user.id, hash, now);
-      this.users.setMustChangePassword(user.id, false, now);
-      this.sessions.revokeAllForUser(user.id, now);
-      this.mfa.forgetAllDevices(user.id);
+  changePasswordWithToken(input, ctx) {
+    return this.#passwordByToken({ purpose: 'change_password', token: input.changeToken, password: input.newPassword, invalid: 'change token is invalid or expired; sign in again' }, (user, now) => {
       this.events.record({ userId: user.id, type: 'password.changed', ip: ctx.ip, meta: { via: 'change_token' } }, now);
     });
-    return this.#requireUser(user.id);
+  }
+
+  /**
+   * A new password on the strength of a one-time token. The password is validated before the token is
+   * spent, so a typo does not burn the link. Whatever else changed the account's credentials meanwhile
+   * has also spent the token.
+   * @param {{ purpose: 'reset_password'|'change_password', token: string, password: string, invalid: string }} o
+   * @param {(user: UserRow, now: number) => void} record  Runs in the same transaction.
+   * @returns {Promise<UserRow>}
+   */
+  #passwordByToken({ purpose, token, password, invalid }, record) {
+    return this.#onCurrent(() => {
+      const row = this.tokens.peek(token, purpose, this.now());
+      if (!row) throw new AuthError('INVALID_TOKEN', invalid);
+      return this.#requireUser(row.user_id);
+    }, async (user) => {
+      await this.#assertNewPassword(password, { email: user.email, user });
+      const hash = await this.hasher.hash(password);
+      const now = this.now();
+      this.db.transaction(() => {
+        this.#assertCurrent(user);
+        if (!this.tokens.consume(token, purpose, now)) throw new AuthError('INVALID_TOKEN', invalid);
+        this.#replacePassword(user, hash, now);
+        this.#credentialsChanged(user.id, { sessions: 'all' }, now);
+        record(user, now);
+      });
+      return this.#requireUser(user.id);
+    });
+  }
+
+  /** Store a new password the user chose: the replaced hash goes into the history, a forced change is satisfied. @param {UserRow} user @param {string} hash @param {number} now */
+  #replacePassword(user, hash, now) {
+    this.mfa.rememberPassword(user.id, user.password_hash, this.options.passwordHistory ?? 0, now);
+    this.users.setPassword(user.id, hash, now);
+    this.users.setMustChangePassword(user.id, false, now);
   }
 
   // ---------------------------------------------------------------- email address
 
   /**
    * The signed-out flow: the user proves the password and gets a link at the NEW address. Always
-   * resolves quietly (an address already in use gets no mail and no hint).
+   * resolves quietly: an address already in use gets no mail and no hint, found out only by the queue.
    * @param {{ email: string, password: string, newEmail: string }} input
    * @param {Ctx} ctx
+   * @returns {Promise<void>}
    */
-  async requestEmailChange(input, ctx) {
-    const found = this.users.byEmail(input.email);
-    const user = await this.#verifyCredentials(found, input.password, ctx, { failedEvent: 'email.change_failed' });
-    if (user.status === 'disabled') throw new AuthError('INVALID_CREDENTIALS', 'email or password is incorrect');
-    const next = UserStore.normalizeEmail(input.newEmail);
-    if (next === user.email) throw new AuthError('INVALID_ARGUMENT', 'that is already the email address of this account');
-    if (this.users.byEmail(next) || this.#resendThrottled(user.id, 'change_email')) return;
-    const now = this.now();
-    const token = this.db.transaction(() => {
-      const t = this.tokens.issue({ userId: user.id, purpose: 'change_email', ttlMs: this.options.verifyTtlMs, payload: next }, now);
-      this.events.record({ userId: user.id, type: 'email.change_requested', ip: ctx.ip }, now);
-      return t;
+  requestEmailChange(input, ctx) {
+    return this.#onCurrent(() => this.users.byEmail(input.email), async (found) => {
+      const user = await this.#verifyCredentials(found, input.password, ctx, { failedEvent: 'email.change_failed' });
+      if (user.status === 'disabled') throw new AuthError('INVALID_CREDENTIALS', 'email or password is incorrect');
+      const next = UserStore.normalizeEmail(input.newEmail);
+      if (next === user.email) throw new AuthError('INVALID_ARGUMENT', 'that is already the email address of this account');
+      this.db.transaction(() => {
+        this.#assertCurrent(user);
+        this.mails.request({ kind: 'change_email', email: next, userId: user.id, ip: ctx.ip });
+      });
     });
-    try {
-      await this.mailer.sendEmailChange({ to: next, name: user.name, url: this.options.changeEmailUrlTemplate.replace('{token}', encodeURIComponent(token)), expiresInMinutes: Math.round(this.options.verifyTtlMs / 60_000) });
-    } catch (err) {
-      this.log.error({ err, userId: user.id }, 'email change mail failed');
-    }
   }
 
   /**
@@ -600,7 +590,7 @@ export class AuthService {
     AuthService.#emailUnique(() => this.db.transaction(() => {
       if (!this.tokens.consume(token, 'change_email', now)) throw new AuthError('INVALID_TOKEN', 'confirmation link is invalid or expired');
       this.users.setEmail(user.id, next, now, now);
-      this.tokens.invalidate(user.id, 'verify_email', now); // a pending verification of the old address no longer applies
+      this.#credentialsChanged(user.id, { sessions: 'keep', email: true }, now);
       this.events.record({ userId: user.id, type: 'email.changed', ip: ctx.ip }, now);
     }));
     try { await this.mailer.sendNotice({ to: previous, name: user.name, kind: 'email_changed', details: { ip: ctx.ip ?? '' } }); } catch (err) { this.log.error({ err, userId: user.id }, 'email change notice failed'); }
@@ -608,34 +598,22 @@ export class AuthService {
   }
 
   /**
-   * Administration: set another address directly. It starts unverified and a verification mail goes to it.
-   * @param {string} userId @param {string} email @param {Ctx} ctx @returns {Promise<UserRow>}
-   */
-  async adminSetEmail(userId, email, ctx) {
-    const user = this.#requireUser(userId);
-    const next = UserStore.normalizeEmail(email);
-    if (next === user.email) return user;
-    if (this.users.byEmail(next)) throw new AuthError('EMAIL_TAKEN', 'an account with this email already exists');
-    const now = this.now();
-    AuthService.#emailUnique(() => this.db.transaction(() => {
-      this.users.setEmail(userId, next, null, now);
-      this.events.record({ userId, type: 'email.changed', ip: ctx.ip, meta: { by: 'admin' } }, now);
-    }));
-    await this.#sendVerification(this.#requireUser(userId));
-    return this.#requireUser(userId);
-  }
-
-  /**
    * One administrative PATCH: name, status, e-mail, a forced password change and a temporary
    * password change together or not at all (an `EMAIL_TAKEN` on the address leaves the rest
    * untouched). `mustChangePassword: true` and `password` (an administrator-set temporary password,
-   * which forces a change automatically) both sign the user out everywhere; the user is mailed.
+   * which forces a change automatically) both sign the user out everywhere; the user is mailed. A new
+   * address starts unverified and gets a verification mail.
    * Side effects (lifecycle event, mails) follow the commit.
    * @param {string} userId @param {{ name?: string|null, status?: 'active'|'disabled', email?: string, mustChangePassword?: boolean, password?: string }} patch @param {Ctx} ctx
    * @returns {Promise<UserRow>}
    */
-  async adminPatch(userId, patch, ctx) {
-    const user = this.#requireUser(userId);
+  adminPatch(userId, patch, ctx) {
+    return this.#onCurrent(() => this.#requireUser(userId), (user) => this.#applyPatch(user, patch, ctx));
+  }
+
+  /** @param {UserRow} user @param {{ name?: string|null, status?: 'active'|'disabled', email?: string, mustChangePassword?: boolean, password?: string }} patch @param {Ctx} ctx @returns {Promise<UserRow>} */
+  async #applyPatch(user, patch, ctx) {
+    const userId = user.id;
     const next = patch.email !== undefined ? UserStore.normalizeEmail(patch.email) : undefined;
     const emailChanged = next !== undefined && next !== user.email;
     if (emailChanged && this.users.byEmail(next)) throw new AuthError('EMAIL_TAKEN', 'an account with this email already exists');
@@ -643,34 +621,36 @@ export class AuthService {
     if (patch.password !== undefined) await this.#assertNewPassword(patch.password, { email: next ?? user.email, user });
     const tempHash = patch.password !== undefined ? await this.hasher.hash(patch.password) : null;
     const forceChange = patch.mustChangePassword === true || tempHash !== null;
+    const waived = !forceChange && patch.mustChangePassword === false && user.must_change_password === 1;
+    const disabled = statusChanged && patch.status === 'disabled';
     const now = this.now();
     AuthService.#emailUnique(() => this.db.transaction(() => {
+      this.#assertCurrent(user);
       if (patch.name !== undefined) this.users.setName(userId, patch.name, now);
       if (tempHash !== null) {
-        this.mfa.rememberPassword(userId, user.password_hash, this.options.passwordHistory ?? 0, now);
-        this.users.setPassword(userId, tempHash, now);
+        this.#replacePassword(user, tempHash, now);
         this.events.record({ userId, type: 'password.reset', ip: ctx.ip, meta: { by: 'admin' } }, now);
       }
       if (forceChange) {
         this.users.setMustChangePassword(userId, true, now);
-        this.sessions.revokeAllForUser(userId, now);
-        this.mfa.forgetAllDevices(userId);
         this.events.record({ userId, type: 'password.change_required', ip: ctx.ip, meta: { by: 'admin' } }, now);
-      } else if (patch.mustChangePassword === false && user.must_change_password) {
+      } else if (waived) {
         this.users.setMustChangePassword(userId, false, now);
         this.events.record({ userId, type: 'password.change_waived', ip: ctx.ip, meta: { by: 'admin' } }, now);
       }
       if (statusChanged && patch.status) {
         this.users.setStatus(userId, patch.status, now);
-        if (patch.status === 'disabled') this.sessions.revokeAllForUser(userId, now);
-        this.events.record({ userId, type: patch.status === 'disabled' ? 'account.disabled' : 'account.enabled', ip: ctx.ip }, now);
+        this.events.record({ userId, type: disabled ? 'account.disabled' : 'account.enabled', ip: ctx.ip }, now);
       }
       if (emailChanged) {
         this.users.setEmail(userId, next, null, now);
         this.events.record({ userId, type: 'email.changed', ip: ctx.ip, meta: { by: 'admin' } }, now);
       }
+      // The new address is unverified: where that bars a sign-in, open sessions may not outlive it either.
+      const signOut = forceChange || disabled || (emailChanged && this.options.loginRequiresVerifiedEmail);
+      if (signOut || waived || emailChanged) this.#credentialsChanged(userId, { sessions: signOut ? 'all' : 'keep', email: emailChanged }, now);
     }));
-    if (statusChanged) this.publisher.publish(patch.status === 'disabled' ? 'auth.user.disabled' : 'auth.user.enabled', { id: userId });
+    if (statusChanged) this.publisher.publish(disabled ? 'auth.user.disabled' : 'auth.user.enabled', { id: userId });
     if (emailChanged) await this.#sendVerification(this.#requireUser(userId));
     if (forceChange) await this.#notice(this.#requireUser(userId), 'password_change_required', ctx);
     return this.#requireUser(userId);
@@ -768,21 +748,28 @@ export class AuthService {
 
   /**
    * Erase the person but keep the account row: the address becomes an unusable placeholder, the name,
-   * password, sessions, tokens and recorded addresses go. The id stays so events and other services'
+   * password, sessions, tokens, queued mails, stored idempotent answers and recorded addresses go. The id stays so events and other services'
    * references still resolve. Irreversible.
    * @param {string} userId @param {Ctx} ctx
    */
   async anonymize(userId, ctx) {
     this.#requireUser(userId);
     const unusable = await this.hasher.hash(randomBytes(32).toString('hex'));
+    // The random part keeps the placeholder free: nobody can register it beforehand for a known id.
+    const placeholder = `anonymized-${userId}-${randomBytes(6).toString('hex')}@anonymized.invalid`;
     const now = this.now();
     this.db.transaction(() => {
-      this.users.anonymize(userId, `anonymized-${userId.slice(0, 8)}@anonymized.invalid`, unusable, now);
-      this.sessions.revokeAllForUser(userId, now);
+      const { email } = this.#requireUser(userId);
+      this.users.anonymize(userId, placeholder, unusable, now);
+      this.sessions.removeAllForUser(userId);
+      this.tokens.removeAll(userId);
+      this.mails.forget(userId, email);
+      this.replays.forgetUser(userId);
       this.events.scrub(userId);
       this.guard.purgeUser(userId);
       this.mfa.purgeUser(userId);
       this.passkeys.removeAll(userId);
+      this.passkeys.clearChallenges(userId);
       this.events.record({ userId, type: 'account.anonymized', ip: ctx.ip }, now);
     });
     this.publisher.publish('auth.user.anonymized', { id: userId });
@@ -799,16 +786,18 @@ export class AuthService {
    */
   async mfaSetup(userId, password, ctx) {
     const box = this.#requireMfaBox();
-    const user = this.#requireUser(userId);
-    await this.#verifyCredentials(user, password, ctx, { failedEvent: 'mfa.setup_failed' });
-    if (user.mfa_enabled_at !== null) throw new AuthError('MFA_ALREADY_ENABLED', 'MFA is already on; turn it off first to enrol a new device');
-    const secret = Totp.generateSecret();
-    const now = this.now();
-    this.db.transaction(() => {
-      this.mfa.setPending(userId, box.seal(secret), now);
-      this.events.record({ userId, type: 'mfa.setup_started', ip: ctx.ip }, now);
+    return this.#onCurrent(() => this.#requireUser(userId), async (user) => {
+      await this.#verifyCredentials(user, password, ctx, { failedEvent: 'mfa.setup_failed' });
+      if (user.mfa_enabled_at !== null) throw new AuthError('MFA_ALREADY_ENABLED', 'MFA is already on; turn it off first to enrol a new device');
+      const secret = Totp.generateSecret();
+      const now = this.now();
+      this.db.transaction(() => {
+        this.#assertCurrent(user); // a pending secret written over an enabled one would turn MFA off
+        this.mfa.setPending(userId, box.seal(secret), now);
+        this.events.record({ userId, type: 'mfa.setup_started', ip: ctx.ip }, now);
+      });
+      return { secret, otpauthUrl: Totp.uri({ secret, account: user.email, issuer: this.options.mfaIssuer ?? 'atc-auth' }) };
     });
-    return { secret, otpauthUrl: Totp.uri({ secret, account: user.email, issuer: this.options.mfaIssuer ?? 'atc-auth' }) };
   }
 
   /**
@@ -818,45 +807,48 @@ export class AuthService {
    */
   async mfaEnable(userId, input, ctx) {
     const box = this.#requireMfaBox();
-    const user = this.#requireUser(userId);
-    await this.#verifyCredentials(user, input.password, ctx, { failedEvent: 'mfa.enable_failed' });
-    const row = this.mfa.get(userId);
-    if (user.mfa_enabled_at !== null) throw new AuthError('MFA_ALREADY_ENABLED', 'MFA is already on');
-    if (!row) throw new AuthError('MFA_SETUP_REQUIRED', 'start the setup first');
-    const now = this.now();
-    const step = Totp.verify(box.open(row.secret), input.code, now);
-    if (step === null) {
-      this.#failSecondFactor(user, ctx, 'mfa.enable_failed', now);
-      throw new AuthError('INVALID_MFA_CODE', 'the code is not valid');
-    }
-    const codes = this.db.transaction(() => {
-      this.mfa.enable(userId, step, now);
-      this.events.record({ userId, type: 'mfa.enabled', ip: ctx.ip }, now);
-      return this.mfa.replaceRecoveryCodes(userId);
+    return this.#onCurrent(() => this.#requireUser(userId), async (user) => {
+      await this.#verifyCredentials(user, input.password, ctx, { failedEvent: 'mfa.enable_failed' });
+      if (user.mfa_enabled_at !== null) throw new AuthError('MFA_ALREADY_ENABLED', 'MFA is already on');
+      const now = this.now();
+      const codes = this.db.transaction(() => {
+        this.#assertCurrent(user);
+        const row = this.mfa.get(userId);
+        if (!row) throw new AuthError('MFA_SETUP_REQUIRED', 'start the setup first');
+        const step = Totp.verify(box.open(row.secret), input.code, now);
+        if (step === null) return null;
+        this.mfa.enable(userId, step, now);
+        this.#credentialsChanged(userId, { sessions: 'keep' }, now);
+        this.events.record({ userId, type: 'mfa.enabled', ip: ctx.ip }, now);
+        return this.mfa.replaceRecoveryCodes(userId);
+      });
+      if (!codes) this.#failSecondFactor(user, ctx, 'mfa.enable_failed', now);
+      await this.#notice(user, 'mfa_enabled', ctx);
+      return codes;
     });
-    await this.#notice(user, 'mfa_enabled', ctx);
-    return codes;
   }
 
   /**
    * Turn MFA off: the password (through the shared lockout) and a current code or a recovery code.
    * @param {string} userId @param {{ password: string, code: string }} input @param {Ctx} ctx
+   * @returns {Promise<void>}
    */
-  async mfaDisable(userId, input, ctx) {
-    const user = this.#requireUser(userId);
-    await this.#verifyCredentials(user, input.password, ctx, { failedEvent: 'mfa.disable_failed' });
-    if (user.mfa_enabled_at === null) throw new AuthError('MFA_NOT_ENABLED', 'MFA is not on');
-    const now = this.now();
-    if (!this.#checkSecondFactor(userId, input.code, now)) {
-      this.#failSecondFactor(user, ctx, 'mfa.disable_failed', now);
-      throw new AuthError('INVALID_MFA_CODE', 'the code is not valid');
-    }
-    this.db.transaction(() => {
-      this.mfa.remove(userId);
-      this.mfa.forgetAllDevices(userId);
-      this.events.record({ userId, type: 'mfa.disabled', ip: ctx.ip }, now);
+  mfaDisable(userId, input, ctx) {
+    return this.#onCurrent(() => this.#requireUser(userId), async (user) => {
+      await this.#verifyCredentials(user, input.password, ctx, { failedEvent: 'mfa.disable_failed' });
+      if (user.mfa_enabled_at === null) throw new AuthError('MFA_NOT_ENABLED', 'MFA is not on');
+      const now = this.now();
+      const done = this.db.transaction(() => {
+        this.#assertCurrent(user);
+        if (!this.#checkSecondFactor(userId, input.code, now)) return false;
+        this.mfa.remove(userId);
+        this.#credentialsChanged(userId, { sessions: 'keep' }, now);
+        this.events.record({ userId, type: 'mfa.disabled', ip: ctx.ip }, now);
+        return true;
+      });
+      if (!done) this.#failSecondFactor(user, ctx, 'mfa.disable_failed', now);
+      await this.#notice(user, 'mfa_disabled', ctx);
     });
-    await this.#notice(user, 'mfa_disabled', ctx);
   }
 
   /**
@@ -866,19 +858,20 @@ export class AuthService {
    */
   async mfaRecoveryCodes(userId, input, ctx) {
     const box = this.#requireMfaBox();
-    const user = this.#requireUser(userId);
-    await this.#verifyCredentials(user, input.password, ctx, { failedEvent: 'mfa.recovery_codes_failed' });
-    const row = this.mfa.get(userId);
-    if (user.mfa_enabled_at === null || !row) throw new AuthError('MFA_NOT_ENABLED', 'MFA is not on');
-    const now = this.now();
-    const step = Totp.verify(box.open(row.secret), input.code, now);
-    if (step === null || !this.mfa.useStep(userId, step)) {
-      this.#failSecondFactor(user, ctx, 'mfa.recovery_codes_failed', now);
-      throw new AuthError('INVALID_MFA_CODE', 'the code is not valid');
-    }
-    return this.db.transaction(() => {
-      this.events.record({ userId, type: 'mfa.recovery_codes_replaced', ip: ctx.ip }, now);
-      return this.mfa.replaceRecoveryCodes(userId);
+    return this.#onCurrent(() => this.#requireUser(userId), async (user) => {
+      await this.#verifyCredentials(user, input.password, ctx, { failedEvent: 'mfa.recovery_codes_failed' });
+      if (user.mfa_enabled_at === null) throw new AuthError('MFA_NOT_ENABLED', 'MFA is not on');
+      const now = this.now();
+      const codes = this.db.transaction(() => {
+        this.#assertCurrent(user);
+        const row = this.mfa.get(userId);
+        const step = row ? Totp.verify(box.open(row.secret), input.code, now) : null;
+        if (step === null || !this.mfa.useStep(userId, step)) return null;
+        this.#credentialsChanged(userId, { sessions: 'keep' }, now);
+        this.events.record({ userId, type: 'mfa.recovery_codes_replaced', ip: ctx.ip }, now);
+        return this.mfa.replaceRecoveryCodes(userId);
+      });
+      return codes ?? this.#failSecondFactor(user, ctx, 'mfa.recovery_codes_failed', now);
     });
   }
 
@@ -892,7 +885,7 @@ export class AuthService {
     const now = this.now();
     this.db.transaction(() => {
       this.mfa.remove(userId);
-      this.mfa.forgetAllDevices(userId);
+      this.#credentialsChanged(userId, { sessions: 'keep' }, now);
       this.events.record({ userId, type: 'mfa.reset', ip: ctx.ip, meta: { by: 'admin' } }, now);
     });
     await this.#notice(user, 'mfa_reset', ctx);
@@ -909,12 +902,16 @@ export class AuthService {
    */
   async passkeyRegistrationOptions(userId, password, ctx) {
     const rp = this.#requireRp();
-    const user = this.#requireUser(userId);
-    await this.#verifyCredentials(user, password, ctx, { failedEvent: 'passkey.failed' });
-    const now = this.now();
     const ttlMs = this.options.passkeyChallengeTtlMs ?? 300_000;
     const challenge = randomBytes(WebAuthn.CHALLENGE_BYTES);
-    this.passkeys.issueChallenge({ challenge, userId, kind: 'register', ttlMs }, now);
+    const user = await this.#onCurrent(() => this.#requireUser(userId), async (current) => {
+      await this.#verifyCredentials(current, password, ctx, { failedEvent: 'passkey.failed' });
+      this.db.transaction(() => {
+        this.#assertCurrent(current);
+        this.passkeys.issueChallenge({ challenge, userId, kind: 'register', ttlMs }, this.now());
+      });
+      return current;
+    });
     return {
       rp: { id: rp.rpId, name: this.options.mfaIssuer ?? 'atc-auth' },
       user: { id: Buffer.from(user.id).toString('base64url'), name: user.email, displayName: user.name ?? user.email },
@@ -1029,9 +1026,7 @@ export class AuthService {
       const handle = input.credential.response.userHandle;
       if (handle && Buffer.from(handle, 'base64url').toString() !== user.id) throw new AuthError('PASSKEY_INVALID', 'user handle does not match the credential', { reason: 'user_handle' });
     }
-    if (user.status === 'disabled') throw new AuthError('ACCOUNT_DISABLED', 'account is disabled');
-    const lockedUntil = Math.max(user.locked_until ?? 0, this.guard.lockedUntil(user.id, ctx.ip ?? 'unknown', now) ?? 0);
-    if (lockedUntil > now) throw new AuthError('ACCOUNT_LOCKED', 'too many failed attempts, try again later', { retryAfterSec: Math.ceil((lockedUntil - now) / 1000) });
+    this.#assertNotLocked(user, ctx, 'passkey.failed');
     const result = this.#webauthn(user.id, ctx, () => WebAuthn.verifyAssertion({
       clientDataJSON, authenticatorData, signature, publicKey: JSON.parse(passkey.public_key), alg: passkey.alg, rpId: rp.rpId, requireUv: mfaChallengeHash === null,
     }), { passkeyId: passkey.id });
@@ -1098,33 +1093,13 @@ export class AuthService {
 
   /**
    * @param {string} userId
-   * @param {{ name?: string|null, status?: 'active'|'disabled' }} patch
-   * @param {Ctx} ctx
-   * @returns {UserRow}
-   */
-  updateUser(userId, patch, ctx) {
-    const user = this.#requireUser(userId);
-    const now = this.now();
-    const statusChanged = patch.status !== undefined && patch.status !== user.status;
-    this.db.transaction(() => {
-      if (patch.name !== undefined) this.users.setName(userId, patch.name, now);
-      if (patch.status !== undefined && patch.status !== user.status) {
-        this.users.setStatus(userId, patch.status, now);
-        if (patch.status === 'disabled') this.sessions.revokeAllForUser(userId, now);
-        this.events.record({ userId, type: patch.status === 'disabled' ? 'account.disabled' : 'account.enabled', ip: ctx.ip }, now);
-      }
-    });
-    if (statusChanged) this.publisher.publish(patch.status === 'disabled' ? 'auth.user.disabled' : 'auth.user.enabled', { id: userId });
-    return this.#requireUser(userId);
-  }
-
-  /**
-   * @param {string} userId
    * @param {Ctx} ctx
    */
   deleteUser(userId, ctx) {
-    this.#requireUser(userId);
+    const { email } = this.#requireUser(userId);
     this.db.transaction(() => {
+      this.mails.forget(userId, email);
+      this.replays.forgetUser(userId);
       this.users.remove(userId);
       this.events.record({ userId, type: 'account.deleted', ip: ctx.ip }, this.now());
     });
@@ -1134,6 +1109,91 @@ export class AuthService {
   // ---------------------------------------------------------------- internals
 
   /**
+   * Run `work` on an account and, when `#assertCurrent` finds inside its transaction that the account
+   * changed while a hash ran, start over on the account as it is now. So a password that a reset just
+   * replaced is refused, a sign-in that raced MFA being turned on asks for the code, and two sign-ins
+   * that rehash the same password both succeed.
+   * @template {UserRow|undefined} U @template T
+   * @param {() => U} load  Reads the account; may refuse (unknown user, spent token).
+   * @param {(user: U) => Promise<T>} work
+   * @returns {Promise<T>}
+   */
+  async #onCurrent(load, work) {
+    for (let round = 0; round < AuthService.MAX_ROUNDS; round += 1) {
+      try {
+        return await work(load());
+      } catch (err) {
+        if (!(err instanceof StaleAccount)) throw err;
+      }
+    }
+    throw new AuthError('ACCOUNT_CHANGED', 'the account kept changing while the request ran; try again');
+  }
+
+  /**
+   * First statement of a transaction that writes on the strength of an earlier read: the account must
+   * still have the password hash, status, address and flags the caller decided on.
+   * @param {UserRow} user
+   */
+  #assertCurrent(user) {
+    const row = this.users.byId(user.id);
+    if (!row || AuthService.#DECIDING.some((c) => row[c] !== user[c])) throw new StaleAccount();
+  }
+
+  static MAX_ROUNDS = 3;
+  static #DECIDING = /** @type {const} */ (['password_hash', 'status', 'must_change_password', 'email', 'email_verified_at', 'mfa_enabled_at']);
+
+  /**
+   * Called in the transaction of every change to a password, an address, MFA or the right to sign in.
+   * What was handed out on the strength of the old credentials stops working: reset, change and
+   * address-change links (also the ones still queued), half-finished sign-ins, open passkey challenges
+   * and remembered devices. A verification link only proves the address it was sent to, so it goes with
+   * the address (`email`), not with the password. Sessions depend on the path: a replaced password or
+   * a disabled account ends them, a new address or an MFA change by itself does not.
+   * @param {string} userId
+   * @param {{ sessions: 'all'|'keep', email?: boolean } | { sessions: 'others', sessionId: string, email?: boolean }} o
+   * @param {number} now
+   */
+  #credentialsChanged(userId, o, now) {
+    this.tokens.invalidate(userId, 'change_password', now);
+    /** @type {import('../types.js').MailKind[]} */
+    const kinds = o.email ? ['reset_password', 'change_email', 'verify_email'] : ['reset_password', 'change_email'];
+    for (const kind of kinds) {
+      this.tokens.invalidate(userId, kind, now);
+      this.mails.cancel(userId, kind);
+    }
+    this.mfa.clearChallenges(userId);
+    this.mfa.forgetAllDevices(userId);
+    this.passkeys.clearChallenges(userId);
+    if (o.sessions === 'all') this.sessions.revokeAllForUser(userId, now);
+    if (o.sessions === 'others') for (const s of this.sessions.activeForUser(userId, now)) if (s.id !== o.sessionId) this.sessions.revoke(s.id, now);
+  }
+
+  /**
+   * The account rules every sign-in path must pass once its factors are proven, the passkey ones
+   * included: not disabled, and verified when `LOGIN_REQUIRES_VERIFIED_EMAIL` says so.
+   * @param {UserRow} user @param {Ctx} ctx
+   */
+  #assertMaySignIn(user, ctx) {
+    const refuse = (/** @type {string} */ reason, /** @type {AuthError} */ err) => {
+      this.events.record({ userId: user.id, type: 'login.failed', ip: ctx.ip, meta: { reason } }, this.now());
+      throw err;
+    };
+    if (user.status === 'disabled') refuse('disabled', new AuthError('ACCOUNT_DISABLED', 'account is disabled'));
+    if (this.options.loginRequiresVerifiedEmail && user.email_verified_at === null) refuse('unverified', new AuthError('EMAIL_NOT_VERIFIED', 'verify your email before signing in'));
+  }
+
+  /** Refuse while the account or this address is locked. @param {UserRow} user @param {Ctx} ctx @param {string} failedEvent */
+  #assertNotLocked(user, ctx, failedEvent) {
+    const now = this.now();
+    const until = Math.max(user.locked_until ?? 0, this.guard.lockedUntil(user.id, ctx.ip ?? 'unknown', now) ?? 0);
+    if (until <= now) return;
+    this.events.record({ userId: user.id, type: failedEvent, ip: ctx.ip, meta: { reason: 'locked' } }, now);
+    throw new AuthError('ACCOUNT_LOCKED', 'too many failed attempts, try again later', { retryAfterSec: Math.ceil((until - now) / 1000) });
+  }
+
+  /**
+   * Signing takes a moment; a session revoked meanwhile gets no access token, which would stay valid
+   * for resource servers that only check the signature.
    * @param {UserRow} user
    * @param {SessionRow} session
    * @param {string} refreshToken
@@ -1141,6 +1201,7 @@ export class AuthService {
    */
   async #tokenPair(user, session, refreshToken) {
     const access = await this.jwt.sign({ sub: user.id, sid: session.id, email: user.email, email_verified: user.email_verified_at !== null }, this.now());
+    if (this.sessions.byId(session.id)?.revoked_at !== null) throw new AuthError('INVALID_TOKEN', 'session has been revoked');
     return { accessToken: access.token, accessTokenExpiresAt: access.expiresAt, refreshToken, refreshTokenExpiresAt: session.expires_at, sessionId: session.id };
   }
 
@@ -1149,7 +1210,7 @@ export class AuthService {
    * @returns {Promise<boolean>} whether the mail was accepted by notify
    */
   async #sendVerification(user) {
-    const token = this.tokens.issue({ userId: user.id, purpose: 'verify_email', ttlMs: this.options.verifyTtlMs }, this.now());
+    const token = this.tokens.issue({ userId: user.id, purpose: 'verify_email', ttlMs: this.options.verifyTtlMs, payload: user.email }, this.now());
     try {
       await this.mailer.sendEmailVerification({
         to: user.email, name: user.name, url: this.options.verifyUrlTemplate.replace('{token}', encodeURIComponent(token)),
@@ -1160,15 +1221,6 @@ export class AuthService {
       this.log.error({ err, userId: user.id }, 'verification email failed');
       return false;
     }
-  }
-
-  /**
-   * @param {string} userId
-   * @param {import('../types.js').TokenPurpose} purpose
-   */
-  #resendThrottled(userId, purpose) {
-    if (this.options.resendCooldownMs <= 0) return false;
-    return this.tokens.issuedSince(userId, purpose, this.now() - this.options.resendCooldownMs) > 0;
   }
 
   /**
@@ -1219,11 +1271,12 @@ export class AuthService {
     try { await this.mailer.sendNotice({ to: user.email, name: user.name, kind, details: { ip: ctx.ip ?? '', ...details } }); } catch (err) { this.log.error({ err, userId: user.id }, `${kind} notice failed`); }
   }
 
-  /** A wrong second factor outside sign-in counts toward the same per-user/address lockout as a wrong password. @param {UserRow} user @param {Ctx} ctx @param {string} type @param {number} now */
+  /** A wrong second factor outside sign-in counts toward the same per-user/address lockout as a wrong password. @param {UserRow} user @param {Ctx} ctx @param {string} type @param {number} now @returns {never} */
   #failSecondFactor(user, ctx, type, now) {
     const pair = this.guard.fail(user.id, ctx.ip ?? 'unknown', { maxFailures: this.options.loginMaxFailures, lockoutMs: this.options.lockoutMs }, now);
     this.events.record({ userId: user.id, type, ip: ctx.ip, meta: { reason: 'bad_code', failures: pair.failures } }, now);
     if (pair.lockedUntil) this.events.record({ userId: user.id, type: 'account.locked', ip: ctx.ip, meta: { scope: 'address' } }, now);
+    throw new AuthError('INVALID_MFA_CODE', 'the code is not valid');
   }
 
   /**
@@ -1232,7 +1285,7 @@ export class AuthService {
    * failure counted and recorded. A success here clears nothing: the counters are reset only when a
    * sign-in completes (`#startSession`), so a second factor cannot be guessed five codes at a time
    * behind a known password. Throws `ACCOUNT_LOCKED` while locked, `INVALID_CREDENTIALS` otherwise;
-   * never reveals which part was wrong.
+   * never reveals which part was wrong. Call it inside `#onCurrent`.
    * @param {UserRow|undefined} user
    * @param {string} password
    * @param {Ctx} ctx
@@ -1240,21 +1293,21 @@ export class AuthService {
    * @returns {Promise<UserRow>}
    */
   async #verifyCredentials(user, password, ctx, { failedEvent = 'login.failed' } = {}) {
-    const now = this.now();
     const addr = ctx.ip ?? 'unknown';
     if (!user) {
       await this.#burnHash(password);
-      this.events.record({ type: failedEvent, ip: ctx.ip, meta: { reason: 'unknown_email' } }, now);
+      this.events.record({ type: failedEvent, ip: ctx.ip, meta: { reason: 'unknown_email' } }, this.now());
       throw new AuthError('INVALID_CREDENTIALS', 'email or password is incorrect');
     }
     // Locks are checked before the hash: a locked account must not be a free scrypt amplifier.
-    const addressLock = this.guard.lockedUntil(user.id, addr, now);
-    const lockedUntil = Math.max(user.locked_until !== null && user.locked_until > now ? user.locked_until : 0, addressLock ?? 0);
-    if (lockedUntil > now) {
-      this.events.record({ userId: user.id, type: failedEvent, ip: ctx.ip, meta: { reason: 'locked' } }, now);
-      throw new AuthError('ACCOUNT_LOCKED', 'too many failed attempts, try again later', { retryAfterSec: Math.ceil((lockedUntil - now) / 1000) });
-    }
+    this.#assertNotLocked(user, ctx, failedEvent);
     const ok = await this.hasher.verify(password, user.password_hash);
+    const current = this.users.byId(user.id);
+    if (!current || current.password_hash !== user.password_hash) throw new StaleAccount();
+    // Again after the hash: guesses sent at the same time all passed the first check, and the ones
+    // that finish after the lock must learn nothing.
+    this.#assertNotLocked(current, ctx, failedEvent);
+    const now = this.now();
     if (!ok) {
       this.db.transaction(() => {
         const pair = this.guard.fail(user.id, addr, { maxFailures: this.options.loginMaxFailures, lockoutMs: this.options.lockoutMs }, now);

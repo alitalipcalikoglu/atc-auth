@@ -16,7 +16,7 @@ Retry-After: 897
 { "error": { "code": "ACCOUNT_LOCKED", "message": "too many failed attempts, try again later", "details": { "retryAfterSec": 897 } } }
 ```
 
-The correct password is refused too while locked. A successful login after the window resets the counter. `lockedUntil` is visible on `GET /v1/users/:id`. Audit log: `login.failed` with `reason: bad_password` and `failures`, then `account.locked`.
+The correct password is refused too while locked, and guesses sent in parallel do not slip past the limit: the lock is checked again after each password check. A successful login after the window resets the counter. `lockedUntil` is visible on `GET /v1/users/:id`. Audit log: `login.failed` with `reason: bad_password` and `failures`, then `account.locked`.
 
 Unknown emails are never locked (there is nothing to lock) but cost the same CPU as a real check.
 

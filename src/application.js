@@ -10,6 +10,7 @@ import { BreachCheck } from './domain/breach-check.js';
 import { MfaStore } from './store/mfa-store.js';
 import { PasskeyStore } from './store/passkey-store.js';
 import { SecretBox } from '@atc-web/atc-service-core/secrets';
+import { MailQueue } from './domain/mail-queue.js';
 import { NotifyMailer } from './domain/mailer.js';
 import { PasswordPolicy } from './domain/password-policy.js';
 import { AuthApi } from './http/auth-api.js';
@@ -17,6 +18,7 @@ import { Maintenance } from './maintenance.js';
 import { ActionTokenStore } from './store/action-token-store.js';
 import { EventStore } from './store/event-store.js';
 import { GuardStore } from './store/guard-store.js';
+import { MailStore } from './store/mail-store.js';
 import { SessionStore } from './store/session-store.js';
 import { UserStore } from './store/user-store.js';
 import { AuditForwarder } from './events/audit-forwarder.js';
@@ -52,6 +54,8 @@ export class Application {
     this.mailer = new NotifyMailer({ baseUrl: config.notifyUrl, apiKey: config.notifyApiKey, appName: config.appName, locale: config.emailLocale, timeoutMs: config.notifyTimeoutMs });
     /** @type {import('fastify').FastifyInstance|null} */
     this.app = null;
+    /** @type {MailQueue|null} */
+    this.mails = null;
     /** @type {Maintenance|null} */
     this.maintenance = null;
     /** @type {(reason: string) => Promise<void>} */
@@ -76,27 +80,35 @@ export class Application {
     await this.jwt.init();
     const mfa = new MfaStore(this.db);
     const passkeys = new PasskeyStore(this.db);
+    const mails = new MailQueue({
+      db: this.db, mails: new MailStore(this.db), users: this.users, tokens: this.tokens, events: this.events, mailer: this.mailer, log: /** @type {any} */ (console),
+      options: {
+        verifyTtlMs: config.verifyTokenTtlMin * 60_000,
+        resetTtlMs: config.resetTokenTtlMin * 60_000,
+        resendCooldownMs: config.resendCooldownSec * 1000,
+        verifyUrlTemplate: config.verifyUrlTemplate,
+        resetUrlTemplate: config.resetUrlTemplate,
+        changeEmailUrlTemplate: config.changeEmailUrlTemplate,
+      },
+    });
+    this.mails = mails;
     const service = new AuthService({
       db: this.db, users: this.users, sessions: this.sessions, tokens: this.tokens, events: this.events, guard: this.guard, publisher: this.publisher,
       mfa, passkeys, mfaBox: config.mfaSecretsKey ? new SecretBox(config.mfaSecretsKey) : null,
       breach: config.passwordBreachCheck ? new BreachCheck({ url: config.passwordBreachUrl, timeoutMs: config.passwordBreachTimeoutMs, log: { warn: (o, m) => this.app?.log.warn(o, m) } }) : null,
       hasher: new PasswordHasher({ logN: config.scryptLogN }),
       policy: new PasswordPolicy({ minLength: config.passwordMinLength }),
-      jwt: this.jwt, mailer: this.mailer, log: /** @type {any} */ (console),
+      jwt: this.jwt, mailer: this.mailer, mails, log: /** @type {any} */ (console),
       options: {
         refreshTtlMs: config.refreshTokenTtlDays * 86_400_000,
         verifyTtlMs: config.verifyTokenTtlMin * 60_000,
-        resetTtlMs: config.resetTokenTtlMin * 60_000,
         loginMaxFailures: config.loginMaxFailures,
         loginMaxFailuresTotal: config.loginMaxFailuresTotal,
         maxSessions: config.maxSessions,
         newDeviceEmail: config.newDeviceEmail,
-        changeEmailUrlTemplate: config.changeEmailUrlTemplate,
         lockoutMs: config.loginLockoutMin * 60_000,
         loginRequiresVerifiedEmail: config.loginRequiresVerifiedEmail,
-        resendCooldownMs: config.resendCooldownSec * 1000,
         verifyUrlTemplate: config.verifyUrlTemplate,
-        resetUrlTemplate: config.resetUrlTemplate,
         passwordHistory: config.passwordHistory,
         mfaChallengeTtlMs: config.mfaChallengeTtlSec * 1000,
         mfaIssuer: config.appName,
@@ -113,6 +125,7 @@ export class Application {
     const app = await api.build();
     this.app = app;
     service.log = app.log.child({ component: 'atc-auth' });
+    mails.log = app.log.child({ component: 'mail-queue' });
     this.maintenance = new Maintenance({ sessions: this.sessions, tokens: this.tokens, events: this.events, guard: this.guard, mfa, passkeys, log: app.log.child({ component: 'maintenance' }), options: { eventRetentionDays: config.eventRetentionDays } });
     // Order and budget: core README "Shutdown order"; forceExitMs is derived in Config, kill_timeout in ecosystem.config.cjs exceeds it.
     const { shutdown } = Lifecycle.install({
@@ -120,7 +133,10 @@ export class Application {
       log: app.log,
       steps: [
         () => this.maintenance?.stop(),
+        // Stopped before the server and awaited after it, so a mail in flight shares the request budget; queued ones stay in the database.
+        () => mails.stop(),
         () => this.app?.close(),
+        () => mails.close(),
         () => this.publisher.close(),
         async () => { const left = await this.audit.drain({ timeoutMs: config.auditDrainMs }); if (left.pending) app.log.warn(left, 'audit backlog not delivered within AUDIT_DRAIN_MS; it stays in the outbox for the next start'); },
         () => this.audit.close(),
@@ -134,6 +150,7 @@ export class Application {
     await app.listen({ port: config.port, host: config.host });
     app.log.info({ tls: config.tls !== null, kid: this.jwt.kid, issuer: config.jwtIssuer }, config.tls ? 'serving HTTPS' : 'serving plain HTTP, terminate TLS at a reverse proxy');
     this.maintenance.start();
+    mails.start();
     if (process.send) process.send('ready'); // PM2 wait_ready
   }
 

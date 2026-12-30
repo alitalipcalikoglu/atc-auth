@@ -16,7 +16,7 @@
  * @property {number} port
  * @property {string} host
  * @property {string} logLevel
- * @property {boolean} trustProxy
+ * @property {number} trustProxyHops  Reverse proxies in front of this service; 0 = none.
  * @property {{ certPath: string, keyPath: string }|null} tls
  * @property {{ url: string, apiKey: string }|null} audit   Audit service to forward events to; null = off.
  * @property {{ url: string, apiKey: string, timeoutMs: number }|null} webhookOut  atc-webhook-out target for events; null = off.
@@ -136,12 +136,28 @@
 
 /** @typedef {'verify_email'|'reset_password'|'change_email'|'change_password'} TokenPurpose */
 
+/** Link mails that go through the durable queue; each is also the purpose of the token it carries. @typedef {'verify_email'|'reset_password'|'change_email'} MailKind */
+
+/**
+ * A requested link mail waiting for delivery.
+ * @typedef {object} MailRow
+ * @property {number} id
+ * @property {MailKind} kind
+ * @property {string|null} user_id  Set at once for change_email, otherwise by the first delivery attempt.
+ * @property {string} email         Where the mail goes; change_email: the new address.
+ * @property {string|null} ip       Who asked.
+ * @property {number} attempts
+ * @property {number} next_at
+ * @property {number} expires_at
+ * @property {number} created_at
+ */
+
 /**
  * @typedef {object} ActionTokenRow
  * @property {string} token_hash
  * @property {string} user_id
  * @property {TokenPurpose} purpose
- * @property {string|null} payload  change_email: the new address; change_password: none.
+ * @property {string|null} payload  verify_email: the address it was sent to; change_email: the new address; otherwise none.
  * @property {number} expires_at
  * @property {number|null} used_at
  * @property {number} created_at

@@ -80,12 +80,11 @@ export class AuthApi {
     const { config } = this;
     const app = Fastify({
       ...(config.tls ? { https: { cert: readFileSync(config.tls.certPath), key: readFileSync(config.tls.keyPath), minVersion: 'TLSv1.2' } } : {}),
-      ...requestOptions({ logger: this.logger, logLevel: config.logLevel, extraRedact: ['req.headers["x-access-token"]'] }),
-      trustProxy: config.trustProxy,
+      ...requestOptions({ trustProxyHops: config.trustProxyHops, logger: this.logger, logLevel: config.logLevel, extraRedact: ['req.headers["x-access-token"]'] }),
       bodyLimit: config.bodyLimit,
       ajv: { customOptions: { removeAdditional: false, coerceTypes: false } },
     });
-    registerRequestContext(app, { trustProxy: config.trustProxy });
+    registerRequestContext(app, { trustProxyHops: config.trustProxyHops });
     app.decorateRequest('apiKeyId', '');
     app.decorateRequest('apiKeyRole', undefined);
     app.decorateRequest('apiKeyScopes', null);
@@ -214,7 +213,8 @@ export class AuthApi {
     api.patch('/users/:id', { schema: { params: Schemas.idParams, body: Schemas.patchUser }, preValidation: ApiKeyAuth.require('write') }, async (request) => {
       const { id } = /** @type {{ id: string }} */ (request.params);
       const body = /** @type {{ email?: string, name?: string|null, status?: 'active'|'disabled', mustChangePassword?: boolean, password?: string }} */ (request.body);
-      if ((body.mustChangePassword !== undefined || body.password !== undefined) && !ApiKeyAuth.hasRole(request, 'admin')) throw new AuthError('FORBIDDEN', 'mustChangePassword and password need an API key with the "admin" role');
+      // Each of these can hand the account to someone else; the rest of the patch is routine.
+      if ((body.mustChangePassword !== undefined || body.password !== undefined || body.email !== undefined) && !ApiKeyAuth.hasRole(request, 'admin')) throw new AuthError('FORBIDDEN', 'email, mustChangePassword and password need an API key with the "admin" role');
       return { user: Views.user(await s.adminPatch(id, body, ctx(request))) };
     });
 
@@ -378,7 +378,7 @@ export class AuthApi {
     });
 
     // ---- administration of a user's MFA
-    api.delete('/users/:id/mfa', { schema: { params: Schemas.idParams }, preValidation: ApiKeyAuth.require('write') }, async (request, reply) => {
+    api.delete('/users/:id/mfa', { schema: { params: Schemas.idParams }, preValidation: ApiKeyAuth.require('admin') }, async (request, reply) => {
       await s.adminResetMfa(/** @type {{ id: string }} */ (request.params).id, ctx(request));
       return reply.code(204).send();
     });
@@ -413,6 +413,7 @@ export class AuthApi {
         '# TYPE auth_passkeys gauge',
         `auth_passkeys ${this.service.passkeys.count()}`,
         ...AuditMetrics.lines(this.audit),
+        ...this.service.mails.metricLines(),
         ...(this.publisher?.metricLines() ?? []),
         '# HELP auth_process_uptime_seconds Process uptime.',
         '# TYPE auth_process_uptime_seconds gauge',

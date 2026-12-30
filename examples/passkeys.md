@@ -112,4 +112,4 @@ authcurl -X DELETE $AUTH/v1/users/usr_mgx1k2ab…/passkeys/pk_mgx1k9…  # 204, 
 - A challenge is spent by the first response that names it, right or wrong: after any `PASSKEY_INVALID`, call the options route again.
 - `rp.name` is `APP_NAME`; the browser shows it in the prompt.
 - Attestation is requested as `none`, so most authenticators send no statement; the `packed` support is for those that send one anyway. Formats such as `fido-u2f`, `tpm`, `android-key` and `apple` are refused: ask for `none`.
-- A forced password change (`PASSWORD_CHANGE_REQUIRED`) and a disabled account still stop a passkey sign-in; a passkey does not bypass administrative state.
+- A forced password change (`PASSWORD_CHANGE_REQUIRED`), a disabled account and, with `LOGIN_REQUIRES_VERIFIED_EMAIL=true`, an unverified address (`EMAIL_NOT_VERIFIED`) still stop a passkey sign-in; a passkey does not bypass administrative state.

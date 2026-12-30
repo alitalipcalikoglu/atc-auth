@@ -244,12 +244,17 @@ paths:
       operationId: atc-auth.users.patch
       summary: Update a user's name, email address, status, or force a password change
       description: >-
-        Requires an API key with the `write` role. Setting `status: "disabled"` revokes every
-        active session for the user as part of the same transaction. `mustChangePassword: true`
+        Requires an API key with the `write` role; `email`, `mustChangePassword` and `password` need
+        the `admin` role, and a patch that names one of them without it is refused as a whole.
+        Setting `status: "disabled"` revokes every active session for the user as part of the same
+        transaction. A new `email` starts unverified and gets a verification mail; with
+        `LOGIN_REQUIRES_VERIFIED_EMAIL=true` it also ends the open sessions. `mustChangePassword: true`
         and `password` (a temporary password set by the administrator, which forces a change on
-        its own) need the `admin` role: both sign the user out everywhere and mail the user; the
+        its own) sign the user out everywhere and mail the user; the
         next sign-in answers `403 PASSWORD_CHANGE_REQUIRED` with a change token once every factor
-        has passed. `mustChangePassword: false` waives a pending requirement.
+        has passed. `mustChangePassword: false` waives a pending requirement. Every change except the
+        name and re-enabling also spends outstanding reset, change and address-change links,
+        half-finished sign-ins and remembered devices.
       tags: [Users]
       x-stack-visibility: authenticated
       requestBody:
@@ -263,10 +268,15 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/UserResponse" }
-        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "400":
+          description: VALIDATION_FAILED (malformed body) or WEAK_PASSWORD (temporary password).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/UserNotFound" }
+        "409": { description: "EMAIL_TAKEN, or ACCOUNT_CHANGED (the account kept changing while the request ran; try again).", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "429": { $ref: "#/components/responses/RateLimited" }
 
     delete:
@@ -569,6 +579,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+        "409": { description: "ACCOUNT_CHANGED (the account kept changing while the request ran; try again).", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "423":
           description: >-
             ACCOUNT_LOCKED — too many failed attempts (`LOGIN_MAX_FAILURES`, default 10). Carries
@@ -695,8 +706,9 @@ paths:
       summary: Re-send the verification email
       description: >-
         Always `202` for a valid request, so the response never reveals whether an account
-        exists. Unknown emails, already-verified emails, and repeats inside the per-user cooldown
-        (`RESEND_COOLDOWN_SEC`, default 60s) are silent no-ops. The per-API-key self-throttle
+        exists. The request is only queued, which takes the same time for every address; the account
+        is looked up afterwards. Unknown emails, already-verified emails, and repeats inside the
+        per-user cooldown (`RESEND_COOLDOWN_SEC`, default 60s) then lead to no mail. The per-API-key self-throttle
         (`429 RATE_LIMITED`) still applies.
       tags: [Email verification]
       x-stack-visibility: authenticated
@@ -708,8 +720,8 @@ paths:
       responses:
         "202":
           description: >-
-            Accepted — the mail was queued, or the request was a silent no-op (all cases look
-            identical to the caller by design).
+            Accepted and queued. Whether a mail goes out is not told (all cases look identical to
+            the caller by design).
           content:
             application/json:
               schema: { $ref: "#/components/schemas/AcceptedResponse" }
@@ -723,8 +735,10 @@ paths:
       summary: Request a password-reset email
       description: >-
         Always `202` for a valid request, so the response never reveals whether an account
-        exists. Unknown emails, disabled accounts, and repeats inside the per-user cooldown
-        (`RESEND_COOLDOWN_SEC`, default 60s) are silent no-ops. The per-API-key self-throttle
+        exists. The request is only queued, which takes the same time for every address; the account
+        is looked up afterwards. Unknown emails, disabled accounts, and repeats inside the per-user
+        cooldown (`RESEND_COOLDOWN_SEC`, default 60s) then lead to no mail. A queued mail survives a
+        restart and is retried while notify is down. The per-API-key self-throttle
         (`429 RATE_LIMITED`) still applies.
       tags: [Password]
       x-stack-visibility: authenticated
@@ -735,7 +749,7 @@ paths:
             schema: { $ref: "#/components/schemas/EmailOnlyRequest" }
       responses:
         "202":
-          description: Accepted, or silently a no-op for an unknown, disabled, or throttled account.
+          description: Accepted and queued; no mail follows for an unknown, disabled, or throttled account.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/AcceptedResponse" }
@@ -749,7 +763,8 @@ paths:
       summary: Reset a password with a reset token
       description: >-
         Revokes every session for the user and marks the email verified (proof of mailbox
-        control) as part of the same transaction.
+        control) as part of the same transaction. A link is also spent by any other change to the
+        password, the address or MFA, and when the account is disabled.
       tags: [Password]
       x-stack-visibility: authenticated
       requestBody:
@@ -769,6 +784,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorEnvelope" }
         "401": { $ref: "#/components/responses/InvalidToken" }
+        "409": { description: "ACCOUNT_CHANGED (the account kept changing while the request ran; try again).", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "429": { $ref: "#/components/responses/RateLimited" }
 
   /v1/auth/password/change:
@@ -805,6 +821,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+        "409": { description: "ACCOUNT_CHANGED (the account kept changing while the request ran; try again).", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "429": { $ref: "#/components/responses/RateLimited" }
 
   /v1/users/{id}/export:
@@ -835,9 +852,9 @@ paths:
         - $ref: '#/components/parameters/IdempotencyKeyHeader'
       summary: Erase the person, keep the account row (irreversible)
       description: >-
-        Requires an API key with the `write` role. The address becomes `anonymized-<id>@anonymized.invalid`,
-        the name, password, sessions and tokens are removed, the account is disabled and the addresses recorded
-        in the user's events are cleared. The id stays, so events and references in other services still resolve.
+        Requires an API key with the `write` role. The address becomes `anonymized-<id>-<random>@anonymized.invalid`,
+        the name, password, sessions, tokens, queued mails and stored `Idempotency-Key` answers are removed, the
+        account is disabled and the addresses and details recorded in the user's events are cleared. The id stays, so events and references in other services still resolve.
       tags: [Users]
       x-stack-visibility: authenticated
       responses:
@@ -853,7 +870,7 @@ paths:
       summary: Ask to change the email address (confirmation goes to the new address)
       description: >-
         The user proves the password. A mail with a link goes to the NEW address; nothing changes until it is used.
-        Always `202`, also when the new address is already taken (no hint). `401 INVALID_CREDENTIALS` for a wrong
+        Always `202`, also when the new address is already taken (no hint; found out only after the answer). `401 INVALID_CREDENTIALS` for a wrong
         email or password, `400 INVALID_ARGUMENT` when the new address equals the current one.
       tags: [Users]
       x-stack-visibility: authenticated
@@ -866,6 +883,7 @@ paths:
         "202": { description: Accepted. }
         "400": { $ref: "#/components/responses/ValidationFailed" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { description: "ACCOUNT_CHANGED (the account kept changing while the request ran; try again).", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "429": { $ref: "#/components/responses/RateLimited" }
 
   /v1/auth/email/confirm:
@@ -983,7 +1001,7 @@ paths:
               schema: { $ref: "#/components/schemas/ErrorEnvelope" }
               example: { error: { code: PASSKEY_INVALID, message: "assertion signature does not verify", details: { reason: signature } } }
         "401": { description: "UNAUTHORIZED or INVALID_TOKEN (the MFA challenge is gone).", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
-        "403": { description: ACCOUNT_DISABLED, PASSKEY_NOT_ALLOWED or PASSWORD_CHANGE_REQUIRED., content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "403": { description: "ACCOUNT_DISABLED, EMAIL_NOT_VERIFIED (`LOGIN_REQUIRES_VERIFIED_EMAIL=true`), PASSKEY_NOT_ALLOWED or PASSWORD_CHANGE_REQUIRED.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "423": { description: ACCOUNT_LOCKED., content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "429": { $ref: "#/components/responses/RateLimited" }
         "503": { description: PASSKEY_UNAVAILABLE., content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
@@ -1016,6 +1034,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/PasskeyCreationOptionsResponse" }
         "401": { $ref: "#/components/responses/InvalidToken" }
+        "409": { description: "ACCOUNT_CHANGED (the account kept changing while the request ran; try again).", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "423": { description: ACCOUNT_LOCKED., content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "429": { $ref: "#/components/responses/RateLimited" }
         "503": { description: PASSKEY_UNAVAILABLE., content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
@@ -1083,7 +1102,7 @@ paths:
             application/json:
               schema: { type: object, additionalProperties: false, required: [secret, otpauthUrl], properties: { secret: { type: string }, otpauthUrl: { type: string } } }
         "401": { $ref: "#/components/responses/InvalidToken" }
-        "409": { description: MFA_ALREADY_ENABLED., content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "409": { description: "MFA_ALREADY_ENABLED, or ACCOUNT_CHANGED (the account kept changing while the request ran; try again).", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "429": { $ref: "#/components/responses/RateLimited" }
         "503": { description: MFA_UNAVAILABLE., content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
 
@@ -1107,7 +1126,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/RecoveryCodesResponse" }
         "401": { description: "INVALID_TOKEN or INVALID_MFA_CODE.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
-        "409": { description: "MFA_ALREADY_ENABLED or MFA_SETUP_REQUIRED.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "409": { description: "MFA_ALREADY_ENABLED or MFA_SETUP_REQUIRED, or ACCOUNT_CHANGED (the account kept changing while the request ran; try again).", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "429": { $ref: "#/components/responses/RateLimited" }
         "503": { description: MFA_UNAVAILABLE., content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
 
@@ -1128,7 +1147,7 @@ paths:
       responses:
         "204": { description: MFA is off. }
         "401": { description: "INVALID_TOKEN, INVALID_CREDENTIALS or INVALID_MFA_CODE.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
-        "409": { description: MFA_NOT_ENABLED., content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "409": { description: "MFA_NOT_ENABLED, or ACCOUNT_CHANGED (the account kept changing while the request ran; try again).", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "423": { description: ACCOUNT_LOCKED., content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "429": { $ref: "#/components/responses/RateLimited" }
 
@@ -1152,7 +1171,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/RecoveryCodesResponse" }
         "401": { description: "INVALID_TOKEN or INVALID_MFA_CODE.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
-        "409": { description: MFA_NOT_ENABLED., content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "409": { description: "MFA_NOT_ENABLED, or ACCOUNT_CHANGED (the account kept changing while the request ran; try again).", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "429": { $ref: "#/components/responses/RateLimited" }
         "503": { description: MFA_UNAVAILABLE., content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
 
@@ -1162,7 +1181,7 @@ paths:
     delete:
       operationId: atc-auth.users.resetMfa
       summary: Remove a user's MFA (lost device)
-      description: Requires an API key with the `write` role. Secret, recovery codes and open challenges are removed; the user is mailed and can enrol again after signing in.
+      description: Requires an API key with the `admin` role. Secret, recovery codes, remembered devices, open challenges and outstanding reset links are removed; the user is mailed and can enrol again after signing in.
       tags: [Users]
       x-stack-visibility: authenticated
       responses:
@@ -1182,9 +1201,9 @@ components:
         `Authorization: Bearer <API key>`. Keys are `id:secret[:role[:proxy]]`; `role` is
         `read`/`write`/`readwrite`/`admin` (missing role defaults to `readwrite`). Back-office
         mutations (`POST /v1/users`, `PATCH /v1/users/{id}`, `POST /v1/users/{id}/anonymize`,
-        `DELETE /v1/users/{id}`, session/device/passkey revocation, MFA reset) require the `write`
-        role (or `readwrite`/`admin`); `POST /v1/users/{id}/unlock` and the `mustChangePassword` /
-        `password` fields of the PATCH require `admin`. Every other `/v1/*` route and `/metrics`
+        `DELETE /v1/users/{id}`, session/device/passkey revocation) require the `write`
+        role (or `readwrite`/`admin`); `POST /v1/users/{id}/unlock`, `DELETE /v1/users/{id}/mfa` and the
+        `email` / `mustChangePassword` / `password` fields of the PATCH require `admin`. Every other `/v1/*` route and `/metrics`
         accept any valid key regardless of role; this sub-scoping is noted per-operation since a
         single Bearer scheme cannot express it structurally.
 
@@ -1278,7 +1297,7 @@ components:
             code:
               type: string
               description: >-
-                Stable machine-readable error code. Domain codes: `EMAIL_TAKEN`, `MFA_ALREADY_ENABLED`,
+                Stable machine-readable error code. Domain codes: `EMAIL_TAKEN`, `ACCOUNT_CHANGED`, `MFA_ALREADY_ENABLED`,
                 `MFA_NOT_ENABLED`, `MFA_SETUP_REQUIRED` (409); `WEAK_PASSWORD`, `INVALID_ARGUMENT`,
                 `INVALID_CURSOR` (400); `INVALID_CREDENTIALS`, `INVALID_TOKEN`, `TOKEN_REUSED`, `MFA_REQUIRED`,
                 `INVALID_MFA_CODE` (401); `ACCOUNT_DISABLED`, `EMAIL_NOT_VERIFIED`, `FORBIDDEN` (403);

@@ -18,6 +18,7 @@ export class ActionTokenStore {
       consume: db.prepare(`UPDATE action_tokens SET used_at = ? WHERE token_hash = ? AND purpose = ? AND used_at IS NULL AND expires_at > ?`),
       invalidate: db.prepare(`UPDATE action_tokens SET used_at = ? WHERE user_id = ? AND purpose = ? AND used_at IS NULL`),
       recentCount: db.prepare(`SELECT COUNT(*) AS n FROM action_tokens WHERE user_id = ? AND purpose = ? AND created_at > ?`),
+      removeAll: db.prepare(`DELETE FROM action_tokens WHERE user_id = ?`),
       purge: db.prepare(`DELETE FROM action_tokens WHERE expires_at < ? OR used_at < ?`),
     };
   }
@@ -74,6 +75,11 @@ export class ActionTokenStore {
    */
   issuedSince(userId, purpose, since) {
     return /** @type {{ n: number }} */ (this.stmt.recentCount.get(userId, purpose, since)).n;
+  }
+
+  /** Delete every token of a user, spent or not, with the addresses they carry (erasure). @param {string} userId */
+  removeAll(userId) {
+    return Number(this.stmt.removeAll.run(userId).changes);
   }
 
   /**

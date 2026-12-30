@@ -90,6 +90,7 @@ test('forced password change: flag set by admin or by a temporary password, sess
   assert.deepEqual(types, ['password.change_required', 'password.reset', 'password.change_waived'].slice(0, 2).concat(types.slice(2)));
   // A mail-based reset satisfies the requirement too.
   await t.service.forgotPassword('m@example.com', ctx);
+  await t.mails.idle();
   const reset = await t.service.resetPassword({ token: t.mailer.lastToken('reset'), password: 'reset passphrase number 3' }, ctx);
   assert.equal(reset.must_change_password, 0);
 });

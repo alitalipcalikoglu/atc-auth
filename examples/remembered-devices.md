@@ -50,7 +50,7 @@ authcurl -X DELETE $AUTH/v1/users/usr_mgx1k2ab…/devices               # {"forg
 
 ## When devices are dropped automatically
 
-Every remembered device is forgotten when the password changes (by the user, by the reset link, by the forced-change flow, by an administrator's temporary password), when the user turns MFA off and when an administrator resets MFA. The next sign-in on every browser asks for the code again.
+Every remembered device is forgotten when the password changes (by the user, by the reset link, by the forced-change flow, by an administrator's temporary password), when the email address changes, when MFA is turned on or off, reset by an administrator or gets new recovery codes, and when the account is disabled. The next sign-in on every browser asks for the code again.
 
 ## Pitfalls
 

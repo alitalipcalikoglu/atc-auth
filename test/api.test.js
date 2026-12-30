@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { after, before, test } from 'node:test';
 import { AuthApi } from '../src/http/auth-api.js';
 import { Config } from '../src/config.js';
-import { API_KEY, ctx, GOOD_PASSWORD, OTHER_KEY, READ_KEY, fullEnv, silentLog, testAuthService } from './helpers.js';
+import { ADMIN_KEY, API_KEY, ctx, GOOD_PASSWORD, OTHER_KEY, READ_KEY, fullEnv, silentLog, testAuthService } from './helpers.js';
 
 /** @type {Awaited<ReturnType<typeof testAuthService>>} */
 let t;
@@ -143,6 +143,7 @@ test('password flows: forgot, reset, change with X-Access-Token', async () => {
   const userId = res.json().user.id;
   assert.equal((await call('POST', '/v1/auth/password/forgot', { email: 'nobody@example.com' })).statusCode, 202);
   assert.equal((await call('POST', '/v1/auth/password/forgot', { email: 'p@example.com' })).statusCode, 202);
+  await t.mails.idle();
   res = await call('POST', '/v1/auth/password/reset', { token: t.mailer.lastToken('reset'), password: 'a brand new strong password' });
   assert.equal(res.statusCode, 200);
   assert.equal(res.json().user.emailVerified, true);
@@ -195,6 +196,8 @@ test('lockout returns 423 with Retry-After; metrics and user paging work', async
   assert.match(metrics.body, /^audit_forward_refused_status 0$/m);
   assert.match(metrics.body, /auth_users\{status="active"\} \d+/);
   assert.match(metrics.body, /auth_sessions_active \d+/);
+  assert.match(metrics.body, /^auth_mail_pending 0$/m);
+  assert.match(metrics.body, /^auth_mail_total\{result="sent"\} \d+$/m);
 
   const other = await app.inject({ url: '/v1/users', headers: { authorization: `Bearer ${OTHER_KEY}` } });
   assert.equal(other.statusCode, 200, 'second key works');
@@ -244,6 +247,13 @@ test('Stage 4: a read-only key cannot register, update or delete a user, but can
   res = await app.inject({ method: 'DELETE', url: `/v1/users/${user.id}/sessions/ses_mgx1k2ab0123456789abcdef`, headers: readAuth });
   assert.equal(res.statusCode, 403, 'a read-only key cannot revoke a session');
 
+  // An address decides who receives the reset link, so changing it needs admin; a name does not.
+  res = await call('PATCH', `/v1/users/${user.id}`, { email: `moved-${Date.now()}@example.com`, name: 'Moved' });
+  assert.deepEqual([res.statusCode, res.json().error?.code, t.users.byId(user.id)?.name], [403, 'FORBIDDEN', null]);
+  assert.equal((await call('PATCH', `/v1/users/${user.id}`, { name: 'Moved' })).statusCode, 200);
+  res = await call('PATCH', `/v1/users/${user.id}`, { email: `moved-${Date.now()}@example.com` }, { authorization: `Bearer ${ADMIN_KEY}` });
+  assert.deepEqual([res.statusCode, res.json().user.emailVerified], [200, false]);
+
   res = await app.inject({ method: 'GET', url: `/v1/users/${user.id}`, headers: readAuth });
   assert.equal(res.statusCode, 200, 'reading is still allowed');
 });
@@ -275,7 +285,9 @@ test('MFA over HTTP: setup and enable with X-Access-Token, MFA_REQUIRED at login
   assert.equal(res.json().user.mfaEnabled, true);
   const id = res.json().user.id;
   assert.equal((await call('DELETE', `/v1/users/${id}/mfa`, undefined, { authorization: `Bearer ${READ_KEY}` })).statusCode, 403);
-  assert.equal((await call('DELETE', `/v1/users/${id}/mfa`)).statusCode, 204);
+  const refused = await call('DELETE', `/v1/users/${id}/mfa`);
+  assert.deepEqual([refused.statusCode, refused.json().error.code], [403, 'FORBIDDEN'], 'write is not enough to take a second factor away');
+  assert.equal((await call('DELETE', `/v1/users/${id}/mfa`, undefined, { authorization: `Bearer ${ADMIN_KEY}` })).statusCode, 204);
   assert.equal((await call('GET', `/v1/users/${id}`)).json().user.mfaEnabled, false);
 });
 

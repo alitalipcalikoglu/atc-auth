@@ -26,6 +26,7 @@ export class PasskeyStore {
       count: db.prepare(`SELECT COUNT(*) AS n FROM passkeys`),
       challengeInsert: db.prepare(`INSERT INTO passkey_challenges (challenge_hash, user_id, kind, expires_at, created_at) VALUES (?, ?, ?, ?, ?)`),
       challengeTake: db.prepare(`DELETE FROM passkey_challenges WHERE challenge_hash = ? AND kind = ? RETURNING user_id, expires_at`),
+      challengesClear: db.prepare(`DELETE FROM passkey_challenges WHERE user_id = ?`),
       challengePurge: db.prepare(`DELETE FROM passkey_challenges WHERE expires_at < ?`),
     };
   }
@@ -78,6 +79,8 @@ export class PasskeyStore {
     return row && row.expires_at > now ? row : undefined;
   }
 
+  /** Drop the open registration and second-factor challenges of a user. @param {string} userId */
+  clearChallenges(userId) { this.stmt.challengesClear.run(userId); }
   /** @param {number} now */
   purgeChallenges(now) { return Number(this.stmt.challengePurge.run(now).changes); }
 }

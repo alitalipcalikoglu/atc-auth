@@ -37,7 +37,7 @@ authcurl -X POST $AUTH/v1/auth/verify-email -d '{ "token": "Qm5…" }'
 authcurl -X POST $AUTH/v1/auth/verify-email/resend -d '{ "email": "ali@example.com" }'
 ```
 
-Always `202 {"accepted":true}`: for unknown addresses, already-verified addresses and repeats within `RESEND_COOLDOWN_SEC` (default 60) nothing is sent, but the response is identical, so it cannot be used to discover accounts. Issuing a new link invalidates the previous one.
+Always `202 {"accepted":true}`: for unknown addresses, already-verified addresses and repeats within `RESEND_COOLDOWN_SEC` (default 60) nothing is sent, but the response is identical, and it is given before the account is looked up, so neither it nor its time can be used to discover accounts. The mail follows from a queue that survives restarts and retries while notify is down. Issuing a new link invalidates the previous one, and a link proves only the address it was sent to.
 
 ## Errors on registration
 
@@ -49,7 +49,7 @@ Always `202 {"accepted":true}`: for unknown addresses, already-verified addresse
 
 ## Requiring verification before login
 
-Default: users can log in before verifying; the access token carries `email_verified: false` so your app can restrict features. Set `LOGIN_REQUIRES_VERIFIED_EMAIL=true` to refuse login with `403 EMAIL_NOT_VERIFIED` until the link is clicked.
+Default: users can log in before verifying; the access token carries `email_verified: false` so your app can restrict features. Set `LOGIN_REQUIRES_VERIFIED_EMAIL=true` to refuse every kind of login, passkeys included, with `403 EMAIL_NOT_VERIFIED` until the link is clicked.
 
 ## Audit trail
 

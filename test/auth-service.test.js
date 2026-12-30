@@ -38,9 +38,11 @@ test('register → verify email → login issues a token pair and audit events',
   assert.ok(verified.email_verified_at);
   throwsWith(() => t.service.verifyEmail(t.mailer.lastToken('verify'), ctx), 'INVALID_TOKEN');
   const before = t.mailer.sent.length;
-  await t.service.resendVerification('ali@example.com', ctx); // silent: already verified
+  await t.service.resendVerification('ali@example.com', ctx);
+  await t.mails.idle(); // silent: already verified
   assert.equal(t.mailer.sent.length, before, 'no mail for an already-verified address');
-  await t.service.resendVerification('nobody@example.com', ctx); // silent
+  await t.service.resendVerification('nobody@example.com', ctx);
+  await t.mails.idle(); // silent
 
   const { tokens, user: loggedIn } = await t.service.login({ email: 'ALI@example.com', password: GOOD_PASSWORD }, ctx);
   assert.equal(loggedIn.id, user.id);
@@ -63,10 +65,12 @@ test('registration succeeds when the mailer fails and resend is throttled', asyn
   const { verificationEmailSent } = await t.service.register({ email: 'a@example.com', password: GOOD_PASSWORD }, ctx);
   assert.equal(verificationEmailSent, false);
   t.mailer.fail = null;
-  await t.service.resendVerification('a@example.com', ctx); // silent: inside the cooldown
+  await t.service.resendVerification('a@example.com', ctx);
+  await t.mails.idle(); // silent: inside the cooldown
   assert.equal(t.mailer.sent.length, 0, 'throttled resend sends nothing');
   t.clock.now += 61_000;
   await t.service.resendVerification('a@example.com', ctx);
+  await t.mails.idle();
   assert.equal(t.mailer.sent.length, 1);
   t.service.verifyEmail(t.mailer.lastToken('verify'), ctx);
 });
@@ -95,10 +99,10 @@ test('login failures lock the account, disabled accounts and unverified emails a
   await t.service.login({ email: 'a@example.com', password: GOOD_PASSWORD }, ctx);
   assert.equal(t.users.byId(user.id)?.failed_logins, 0);
 
-  t.service.updateUser(user.id, { status: 'disabled' }, ctx);
+  await t.service.adminPatch(user.id, { status: 'disabled' }, ctx);
   await rejectsWith(t.service.login({ email: 'a@example.com', password: GOOD_PASSWORD }, ctx), 'ACCOUNT_DISABLED');
   assert.equal(t.sessions.activeForUser(user.id, t.clock.now).length, 0, 'disabling revokes sessions');
-  t.service.updateUser(user.id, { status: 'active', name: 'Renamed' }, ctx);
+  await t.service.adminPatch(user.id, { status: 'active', name: 'Renamed' }, ctx);
   assert.equal(t.users.byId(user.id)?.name, 'Renamed');
 
   const strict = await testAuthService({ LOGIN_REQUIRES_VERIFIED_EMAIL: 'true' });
@@ -143,8 +147,10 @@ test('forgot/reset password revokes sessions and verifies the mailbox; change pa
   const { user } = await t.service.register({ email: 'a@example.com', password: GOOD_PASSWORD }, ctx);
   const s1 = await t.service.login({ email: 'a@example.com', password: GOOD_PASSWORD }, ctx);
   await t.service.forgotPassword('nobody@example.com', ctx);
+  await t.mails.idle();
   assert.equal(t.mailer.sent.filter((m) => m.kind === 'reset').length, 0);
   await t.service.forgotPassword('a@example.com', ctx);
+  await t.mails.idle();
   const resetToken = t.mailer.lastToken('reset');
   await rejectsWith(t.service.resetPassword({ token: resetToken, password: 'short' }, ctx), 'WEAK_PASSWORD');
   const after = await t.service.resetPassword({ token: resetToken, password: 'another very good password' }, ctx);
@@ -172,7 +178,9 @@ test('forgot-password inside the cooldown is a silent no-op, not an error', asyn
   await t.service.register({ email: 'f@example.com', password: GOOD_PASSWORD }, ctx);
   const before = t.mailer.sent.length;
   await t.service.forgotPassword('f@example.com', ctx);
-  await t.service.forgotPassword('f@example.com', ctx); // silent: inside the cooldown
+  await t.mails.idle();
+  await t.service.forgotPassword('f@example.com', ctx);
+  await t.mails.idle(); // silent: inside the cooldown
   assert.equal(t.mailer.sent.length, before + 1, 'only the first request sends a mail');
 });
 
@@ -180,10 +188,10 @@ test('events: user lifecycle is published with ids only, never e-mail addresses'
   /** @type {[string, any][]} */ const out = [];
   const t = await testAuthService({}, { publish: (/** @type {string} */ type, /** @type {any} */ data) => out.push([type, data]) });
   const { user } = await t.service.register({ email: 'ev@example.com', password: GOOD_PASSWORD }, ctx);
-  t.service.updateUser(user.id, { name: 'No status change' }, ctx);
-  t.service.updateUser(user.id, { status: 'disabled' }, ctx);
-  t.service.updateUser(user.id, { status: 'disabled' }, ctx);
-  t.service.updateUser(user.id, { status: 'active' }, ctx);
+  await t.service.adminPatch(user.id, { name: 'No status change' }, ctx);
+  await t.service.adminPatch(user.id, { status: 'disabled' }, ctx);
+  await t.service.adminPatch(user.id, { status: 'disabled' }, ctx);
+  await t.service.adminPatch(user.id, { status: 'active' }, ctx);
   t.service.deleteUser(user.id, ctx);
   assert.deepEqual(out.map(([type]) => type), ['auth.user.created', 'auth.user.disabled', 'auth.user.enabled', 'auth.user.deleted']);
   assert.ok(out.every(([, d]) => Object.keys(d).join() === 'id' && d.id === user.id));
@@ -208,7 +216,7 @@ test('two registrations racing past the e-mail check: the loser gets EMAIL_TAKEN
   const byEmail = t.users.byEmail.bind(t.users);
   t.users.byEmail = () => undefined; // the pre-check saw nothing; only the UNIQUE index stands
   await rejectsWith(t.service.register({ email: 'race@example.com', password: GOOD_PASSWORD }, ctx), 'EMAIL_TAKEN');
-  await rejectsWith(t.service.adminSetEmail((await t.service.register({ email: 'other@example.com', password: GOOD_PASSWORD }, ctx)).user.id, 'race@example.com', ctx), 'EMAIL_TAKEN');
+  await rejectsWith(t.service.adminPatch((await t.service.register({ email: 'other@example.com', password: GOOD_PASSWORD }, ctx)).user.id, { email: 'race@example.com' }, ctx), 'EMAIL_TAKEN');
   t.users.byEmail = byEmail;
 });
 
@@ -216,11 +224,13 @@ test('a reset link issued before the account was disabled cannot reset its passw
   const t = await testAuthService({ RESEND_COOLDOWN_SEC: '0' });
   const { user } = await t.service.register({ email: 'off@example.com', password: GOOD_PASSWORD }, ctx);
   await t.service.forgotPassword('off@example.com', ctx);
+  await t.mails.idle();
   const token = t.mailer.lastToken('reset');
-  t.service.updateUser(user.id, { status: 'disabled' }, ctx);
-  await rejectsWith(t.service.resetPassword({ token, password: 'another very good password' }, ctx), 'ACCOUNT_DISABLED');
+  await t.service.adminPatch(user.id, { status: 'disabled' }, ctx);
+  await rejectsWith(t.service.resetPassword({ token, password: 'another very good password' }, ctx), 'INVALID_TOKEN');
   assert.equal(t.users.byId(user.id)?.email_verified_at, null, 'nothing was changed');
-  assert.ok(t.events.forUser(user.id, { limit: 10 }).some((e) => e.type === 'password.reset_failed'));
+  await t.service.adminPatch(user.id, { status: 'active' }, ctx);
+  await rejectsWith(t.service.resetPassword({ token, password: 'another very good password' }, ctx), 'INVALID_TOKEN');
 });
 
 test('adminPatch: name, status and e-mail change in one transaction; a taken e-mail changes nothing', async () => {

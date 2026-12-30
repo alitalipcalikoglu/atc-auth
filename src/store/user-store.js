@@ -23,6 +23,7 @@ export class UserStore {
       count: db.prepare(`SELECT COUNT(*) AS n FROM users`),
       countByStatus: db.prepare(`SELECT status, COUNT(*) AS n FROM users GROUP BY status`),
       setPassword: db.prepare(`UPDATE users SET password_hash = ?, password_changed_at = ?, failed_logins = 0, locked_until = NULL, updated_at = ? WHERE id = ?`),
+      rehash: db.prepare(`UPDATE users SET password_hash = ? WHERE id = ? AND password_hash = ?`),
       setVerified: db.prepare(`UPDATE users SET email_verified_at = COALESCE(email_verified_at, ?), updated_at = ? WHERE id = ?`),
       setStatus: db.prepare(`UPDATE users SET status = ?, updated_at = ? WHERE id = ?`),
       setEmail: db.prepare(`UPDATE users SET email = ?, email_verified_at = ?, updated_at = ? WHERE id = ?`),
@@ -111,6 +112,15 @@ export class UserStore {
    */
   setPassword(id, passwordHash, now = Date.now()) {
     this.stmt.setPassword.run(passwordHash, now, now, id);
+  }
+
+  /**
+   * Store the same password under stronger parameters. Nothing else changes (it is not a password
+   * change), and nothing at all when the stored hash is no longer the one that was verified.
+   * @param {string} id @param {string} from @param {string} to
+   */
+  rehash(id, from, to) {
+    this.stmt.rehash.run(to, id, from);
   }
 
   /**

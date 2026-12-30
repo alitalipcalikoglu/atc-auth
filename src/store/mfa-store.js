@@ -116,6 +116,8 @@ export class MfaStore {
 
   /** @param {string} tokenHash */
   deleteChallenge(tokenHash) { this.stmt.challengeDelete.run(tokenHash); }
+  /** Drop every open sign-in challenge of a user. @param {string} userId */
+  clearChallenges(userId) { this.stmt.challengesClear.run(userId); }
   /** @param {number} now */
   purgeChallenges(now) { return Number(this.stmt.challengePurge.run(now).changes); }
 

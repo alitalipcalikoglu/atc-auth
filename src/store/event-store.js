@@ -34,6 +34,8 @@ export class EventStore {
       forUser: db.prepare(`SELECT ${C} FROM events WHERE user_id = ? AND id < ? ORDER BY id DESC LIMIT ?`),
       purge: db.prepare(`DELETE FROM events WHERE at < ?`),
       scrub: db.prepare(`UPDATE events SET ip = NULL, meta = NULL WHERE user_id = ?`),
+      outboxForget: db.prepare(`DELETE FROM outbox WHERE sent_at IS NOT NULL AND instr(payload, ?) > 0`),
+      outboxScrub: db.prepare(`UPDATE outbox SET payload = json_remove(payload, '$.ip', '$.meta') WHERE sent_at IS NULL AND json_valid(payload) AND instr(payload, ?) > 0`),
       outboxInsert: db.prepare(`INSERT INTO outbox (id, at, payload) VALUES (?, ?, ?)`),
       outboxPending: db.prepare(`SELECT id, at, payload FROM outbox WHERE sent_at IS NULL ORDER BY at LIMIT ?`),
       outboxCount: db.prepare(`SELECT COUNT(*) AS n FROM outbox WHERE sent_at IS NULL`),
@@ -68,8 +70,14 @@ export class EventStore {
     return /** @type {EventRow[]} */ (this.stmt.forUser.all(userId, beforeId, limit));
   }
 
-  /** Drop addresses and details from a user's stored events (their types and times stay). @param {string} userId */
+  /**
+   * Drop addresses and details from a user's stored events (their types and times stay). The same goes
+   * for the outbox: what was already forwarded is deleted, what still waits is forwarded without them.
+   * @param {string} userId
+   */
   scrub(userId) {
+    this.stmt.outboxForget.run(userId);
+    this.stmt.outboxScrub.run(userId);
     return Number(this.stmt.scrub.run(userId).changes);
   }
 

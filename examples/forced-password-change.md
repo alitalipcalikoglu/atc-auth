@@ -52,7 +52,7 @@ A reset through the e-mail link (`POST /v1/auth/password/forgot` → `reset`) cl
 authcurl -X PATCH $AUTH/v1/users/usr_mgx1k2ab… -d '{ "mustChangePassword": false }'
 ```
 
-`password.change_waived`. Sessions revoked earlier stay revoked.
+`password.change_waived`. Sessions revoked earlier stay revoked, and a change token already handed out stops working.
 
 ## Unlock
 
@@ -70,6 +70,6 @@ Clears the account counter and lock and every per-address counter and lock. Know
 
 ## Pitfalls
 
-- `mustChangePassword` and `password` in a PATCH need `admin`; a `readwrite` key may still change `name`, `email` and `status` with the same route.
+- `mustChangePassword` and `password` in a PATCH need `admin`; as does `email`; a `readwrite` key may still change `name` and `status` with the same route.
 - Setting `status: "disabled"` together with `mustChangePassword: true` is allowed; the user is told to change the password but cannot sign in until re-enabled.
 - The change token is **not** an access token: it opens exactly one route (`password/change`) and nothing else.

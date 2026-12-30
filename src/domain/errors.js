@@ -14,6 +14,7 @@ export class AuthError extends Error {
     INVALID_TOKEN: 401,
     TOKEN_REUSED: 401,
     INVALID_ARGUMENT: 400,
+    ACCOUNT_CHANGED: 409,
     USER_NOT_FOUND: 404,
     SESSION_NOT_FOUND: 404,
     INVALID_MFA_CODE: 401,
@@ -42,5 +43,16 @@ export class AuthError extends Error {
     this.code = code;
     this.statusCode = AuthError.STATUS[code];
     this.details = details;
+  }
+}
+
+/**
+ * Internal: the account changed between the read a decision was based on and the transaction that
+ * would write it. `AuthService` starts over on the current row; it never reaches a caller.
+ */
+export class StaleAccount extends Error {
+  constructor() {
+    super('account changed during the request');
+    this.name = 'StaleAccount';
   }
 }

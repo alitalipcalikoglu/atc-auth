@@ -24,6 +24,7 @@ export class SessionStore {
       revokeAllForUser: db.prepare(`UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`),
       activeForUser: db.prepare(`SELECT ${C} FROM sessions WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ? ORDER BY last_used_at DESC`),
       countActive: db.prepare(`SELECT COUNT(*) AS n FROM sessions WHERE revoked_at IS NULL AND expires_at > ?`),
+      removeAllForUser: db.prepare(`DELETE FROM sessions WHERE user_id = ?`),
       purge: db.prepare(`DELETE FROM sessions WHERE expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)`),
     };
   }
@@ -104,6 +105,11 @@ export class SessionStore {
    */
   activeForUser(userId, now = Date.now()) {
     return /** @type {SessionRow[]} */ (this.stmt.activeForUser.all(userId, now));
+  }
+
+  /** Delete a user's sessions with the addresses and agents they hold (erasure). @param {string} userId */
+  removeAllForUser(userId) {
+    return Number(this.stmt.removeAllForUser.run(userId).changes);
   }
 
   /** @param {number} [now] */

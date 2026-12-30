@@ -219,5 +219,23 @@ export class Database extends CoreDatabase {
     );
     CREATE INDEX passkey_challenges_expiry ON passkey_challenges (expires_at);
     `,
+    `
+    -- Link mails asked for by address (password reset, verification resend, address change), stored
+    -- before the request is answered and delivered in the background, see MailQueue. No token is kept
+    -- here. "user_id" stays empty until a delivery looked the address up.
+    CREATE TABLE mail_queue (
+      id          INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind        TEXT NOT NULL CHECK (kind IN ('verify_email', 'reset_password', 'change_email')),
+      user_id     TEXT REFERENCES users(id) ON DELETE CASCADE,
+      email       TEXT NOT NULL,
+      ip          TEXT,
+      attempts    INTEGER NOT NULL DEFAULT 0,
+      next_at     INTEGER NOT NULL,
+      expires_at  INTEGER NOT NULL,
+      created_at  INTEGER NOT NULL
+    );
+    CREATE INDEX mail_queue_next ON mail_queue (next_at);
+    CREATE INDEX mail_queue_user ON mail_queue (user_id, kind);
+    `,
   ];
 }

@@ -160,6 +160,20 @@ test('passwordless: off by default; on, a discoverable credential with user veri
   await assert.rejects(t.service.loginPasskey({ credential: auth.get(seventh.challenge, { signCount: stored + 30, userHandle: handle }) }, ctx), code('ACCOUNT_DISABLED'));
 });
 
+test('a passkey sign-in obeys LOGIN_REQUIRES_VERIFIED_EMAIL like a password sign-in, passwordless and as second factor', async () => {
+  const { t, user, auth } = await enrolled({ PASSKEY_PASSWORDLESS: 'true', LOGIN_REQUIRES_VERIFIED_EMAIL: 'true' });
+  const signIn = () => t.service.loginPasskey({ credential: auth.get(t.service.passkeySigninOptions({}, ctx).challenge, { userHandle: Buffer.from(user.id).toString('base64url') }) }, ctx);
+  await assert.rejects(signIn(), code('EMAIL_NOT_VERIFIED'));
+  assert.equal(t.sessions.activeForUser(user.id, t.clock.now).length, 0);
+  assert.equal(JSON.parse(/** @type {string} */ (t.events.forUser(user.id, { limit: 1 })[0].meta)).reason, 'unverified');
+  // The rule is answered only to a proven credential: a bad signature learns nothing about the account.
+  await assert.rejects(t.service.loginPasskey({ credential: auth.get(t.service.passkeySigninOptions({}, ctx).challenge, { badSig: true }) }, ctx), invalid('signature'));
+  const mfaToken = t.service.mfa.createChallenge(user.id, 60_000, t.clock.now); // as if the address lost its verification after the password step
+  await assert.rejects(t.service.loginPasskey({ credential: auth.get(t.service.passkeySigninOptions({ mfaToken }, ctx).challenge), mfaToken }, ctx), code('EMAIL_NOT_VERIFIED'));
+  t.users.markVerified(user.id, t.clock.now);
+  assert.ok((await signIn()).tokens.accessToken);
+});
+
 test('remove, anonymise and RS256 round trip', async () => {
   const { t, user, auth, passkey } = await enrolled({ PASSKEY_PASSWORDLESS: 'true' }, 'RS256');
   const options = t.service.passkeySigninOptions({}, ctx);

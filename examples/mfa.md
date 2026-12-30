@@ -67,7 +67,7 @@ New codes replace all old ones. Turning off needs the password (same lockout as 
 authcurl -X DELETE $AUTH/v1/users/$USER_ID/mfa
 ```
 
-`204`; needs a `write` key. The secret, recovery codes and open challenges are removed, the user is mailed and signs in with the password alone until they enrol again. The admin console has a "Reset MFA" action on the user page. `GET /v1/users/:id` shows `mfaEnabled` and `mfaEnabledAt`.
+`204`; needs an `admin` key (it takes a factor away from the account; `readwrite` answers `403 FORBIDDEN`). The secret, recovery codes, remembered devices, open challenges and outstanding reset links are removed, the user is mailed and signs in with the password alone until they enrol again. The admin console has a "Reset MFA" action on the user page. `GET /v1/users/:id` shows `mfaEnabled` and `mfaEnabledAt`.
 
 ## Pitfalls
 
