@@ -2,11 +2,17 @@
 
 /**
  * Maps the security events this service stores per user onto audit-service events: every event
- * becomes `atc-auth.<type>`; attempts that did not succeed are `failure`, everything else `success`.
+ * becomes `atc-auth.<type>`; attempts that did not succeed (every type that ends in `failed`) and signs of
+ * an attack are `failure`, everything else `success`.
  */
 export class AuditEvents {
-  /** Event types recorded as failures. */
-  static FAILURES = new Set(['login.failed', 'login.mfa_failed', 'password.change_failed', 'session.reuse_detected', 'account.locked', 'email.change_failed', 'passkey.failed', 'passkey.counter_regressed']);
+  /** Failures whose type does not say so. */
+  static FAILURES = new Set(['session.reuse_detected', 'account.locked', 'passkey.counter_regressed']);
+
+  /** @param {string} type @returns {'success'|'failure'} */
+  static outcome(type) {
+    return /[._]failed$/.test(type) || AuditEvents.FAILURES.has(type) ? 'failure' : 'success';
+  }
 
   /** Event types whose audit action is not simply `atc-auth.<type>`. */
   static ACTIONS = new Map([['user.unlocked', 'atc-auth.user.unlock']]);
@@ -19,7 +25,7 @@ export class AuditEvents {
   static fromSecurityEvent(e, at) {
     return {
       action: AuditEvents.ACTIONS.get(e.type) ?? `atc-auth.${e.type}`,
-      outcome: AuditEvents.FAILURES.has(e.type) ? 'failure' : 'success',
+      outcome: AuditEvents.outcome(e.type),
       actor: e.userId ? { type: 'user', id: e.userId } : undefined,
       target: e.userId ? { type: 'user', id: e.userId } : undefined,
       ip: e.ip ?? undefined,

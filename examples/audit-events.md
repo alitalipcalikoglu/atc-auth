@@ -25,15 +25,18 @@ curl -s -H "Authorization: Bearer $AUTH_KEY" "$AUTH/metrics" | grep audit_forwar
 | `atc-auth.email.verified`, `atc-auth.email.verification_resent` | Verification flow | success |
 | `atc-auth.login.succeeded` | Login (meta: `sessionId`) | success |
 | `atc-auth.login.failed` | Wrong password, unknown email, locked, disabled or unverified account (meta: `reason`, `failures`) | failure |
-| `atc-auth.account.locked` | Too many failures | failure |
+| `atc-auth.login.mfa_failed` | Wrong second factor at sign-in | failure |
+| `atc-auth.account.locked` | Too many failures (meta: `scope` `address` or `account`) | failure |
 | `atc-auth.session.refreshed`, `atc-auth.logout` | Token refresh, logout | success |
-| `atc-auth.session.reuse_detected` | A rotated refresh token was presented again (all sessions of the user revoked) | failure |
+| `atc-auth.session.reuse_detected` | An earlier refresh token was presented again (that session revoked, meta: `sessionId`) | failure |
 | `atc-auth.session.revoked`, `atc-auth.sessions.revoked_all` | Admin or user revocation | success |
 | `atc-auth.password.reset_requested`, `atc-auth.password.reset`, `atc-auth.password.changed` | Password flows | success |
 | `atc-auth.password.change_failed` | Wrong current password | failure |
+| `atc-auth.mfa.setup_failed`, `atc-auth.mfa.enable_failed`, `atc-auth.mfa.disable_failed`, `atc-auth.mfa.recovery_codes_failed` | Wrong password or code on an MFA setting (meta: `reason`) | failure |
+| `atc-auth.email.change_failed`, `atc-auth.passkey.failed`, `atc-auth.passkey.counter_regressed` | Wrong password on an email change, refused passkey | failure |
 | `atc-auth.account.disabled`, `atc-auth.account.enabled`, `atc-auth.account.deleted` | Admin actions on the account | success |
 
-`actor` and `target` are `{ "type": "user", "id": "<user id>" }` when the user is known; `atc-auth.login.failed` for an unknown email has neither, only the IP.
+`actor` and `target` are `{ "type": "user", "id": "<user id>" }` when the user is known; `atc-auth.login.failed` for an unknown email has neither, only the IP. The outcome is `failure` for every type that ends in `failed`, for `account.locked`, `session.reuse_detected` and `passkey.counter_regressed`; every other type of the per-user log is a `success`.
 
 ## Query examples on the audit side
 

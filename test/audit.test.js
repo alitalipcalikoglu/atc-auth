@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { AuditEvents } from '../src/domain/audit-events.js';
 import { Database } from '../src/db.js';
@@ -51,4 +52,16 @@ test('security events are forwarded as auth.* audit events with outcome, actor a
   assert.deepEqual([b.actor, b.target, b.outcome], [undefined, undefined, 'failure']);
   assert.deepEqual([c.action, c.outcome], ['atc-auth.login.succeeded', 'success']);
   assert.equal(events.forUser('u1', { limit: 10 }).length, 2, 'local log still written');
+});
+
+test('every event type this service records has the right outcome, the failed MFA settings included', () => {
+  const sources = ['auth-service.js', 'mail-queue.js'].map((f) => readFileSync(new URL(`../src/domain/${f}`, import.meta.url), 'utf8')).join('\n');
+  const types = new Set([...sources.matchAll(/'((?:user|account|login|logout|session|sessions|password|email|mfa|passkey)(?:\.[a-z_]+)?)'/g)].map((m) => m[1]).filter((t) => t.includes('.') || t === 'logout'));
+  assert.ok(types.size > 40, `only ${types.size} types found`);
+  const failures = [...types].filter((type) => AuditEvents.fromSecurityEvent({ userId: 'u1', type, ip: null, meta: null }, 0).outcome === 'failure');
+  assert.deepEqual(failures.sort(), [
+    'account.locked', 'email.change_failed', 'login.failed', 'login.mfa_failed',
+    'mfa.disable_failed', 'mfa.enable_failed', 'mfa.recovery_codes_failed', 'mfa.setup_failed',
+    'passkey.counter_regressed', 'passkey.failed', 'password.change_failed', 'session.reuse_detected',
+  ]);
 });
