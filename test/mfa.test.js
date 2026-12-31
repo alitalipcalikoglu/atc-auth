@@ -165,3 +165,26 @@ test('MFA: wrong codes on disable count toward the lockout like every other seco
   await assert.rejects(t.service.mfaDisable(user.id, { password: GOOD_PASSWORD, code: totp() }, ctx), code('ACCOUNT_LOCKED'));
   assert.equal(t.users.byId(user.id)?.mfa_enabled_at !== null, true);
 });
+
+test('MFA: wrong codes from many addresses lock the account; without the password nobody gets to count one', async () => {
+  const { t, user, totp } = await enrolled({ LOGIN_MAX_FAILURES_TOTAL: '12' });
+  const signedIn = await t.service.loginMfa({ mfaToken: await passwordStep(t), code: totp() }, ctx); // clears the enrolment's failures
+  t.clock.now += 30_000;
+  const failures = () => t.users.byId(user.id)?.failed_logins;
+  assert.equal(failures(), 0);
+  // A stranger has no challenge, and neither a made-up nor a spent one counts for anybody.
+  for (const mfaToken of ['x'.repeat(43), 'A'.repeat(43)]) await assert.rejects(t.service.loginMfa({ mfaToken, code: '111111' }, at('192.0.2.1')), code('INVALID_TOKEN'));
+  assert.equal(failures(), 0);
+
+  let n = 0;
+  for (let round = 0; round < 2; round += 1) {
+    const mfaToken = await passwordStep(t, `192.0.2.${++n}`);
+    for (let i = 0; i < 5; i += 1) await assert.rejects(t.service.loginMfa({ mfaToken, code: '111111' }, at(`192.0.2.${++n}`)), code('INVALID_MFA_CODE'));
+  }
+  await assert.rejects(t.service.mfaDisable(user.id, { password: GOOD_PASSWORD, code: '111111' }, at(`192.0.2.${++n}`)), code('INVALID_MFA_CODE'));
+  await assert.rejects(t.service.mfaRecoveryCodes(user.id, { password: GOOD_PASSWORD, code: '111111' }, at(`192.0.2.${++n}`)), code('INVALID_MFA_CODE'));
+  await assert.rejects(t.service.login({ email: 'm@example.com', password: GOOD_PASSWORD }, at('198.51.100.77')), code('ACCOUNT_LOCKED'), 'twelve wrong codes, each from its own address');
+  const last = t.events.forUser(user.id, { limit: 10 }).find((e) => e.type === 'account.locked');
+  assert.deepEqual(JSON.parse(String(last?.meta)), { scope: 'account' });
+  assert.ok((await t.service.refresh(signedIn.tokens.refreshToken, ctx)).tokens.accessToken, 'open sessions go on');
+});

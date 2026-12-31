@@ -29,7 +29,9 @@ export class UserStore {
       setEmail: db.prepare(`UPDATE users SET email = ?, email_verified_at = ?, updated_at = ? WHERE id = ?`),
       anonymize: db.prepare(`UPDATE users SET email = ?, name = NULL, password_hash = ?, status = 'disabled', email_verified_at = NULL, failed_logins = 0, locked_until = NULL, updated_at = ? WHERE id = ?`),
       setName: db.prepare(`UPDATE users SET name = ?, updated_at = ? WHERE id = ?`),
-      loginFailed: db.prepare(`UPDATE users SET failed_logins = failed_logins + 1, locked_until = CASE WHEN failed_logins + 1 >= ? THEN ? ELSE locked_until END, updated_at = ? WHERE id = ? RETURNING failed_logins, locked_until`),
+      loginFailed: db.prepare(`UPDATE users SET failed_logins = f.n, locked_until = CASE WHEN f.n >= $max THEN $until WHEN users.locked_until <= $now THEN NULL ELSE users.locked_until END, updated_at = $now
+        FROM (SELECT CASE WHEN locked_until <= $now THEN 1 ELSE failed_logins + 1 END AS n FROM users WHERE id = $id) AS f
+        WHERE users.id = $id RETURNING failed_logins, locked_until`),
       loginSucceeded: db.prepare(`UPDATE users SET failed_logins = 0, locked_until = NULL, updated_at = ? WHERE id = ?`),
       remove: db.prepare(`DELETE FROM users WHERE id = ?`),
     };
@@ -160,13 +162,14 @@ export class UserStore {
   }
 
   /**
-   * Count a failed login; locks the account when the threshold is reached.
+   * Count a failed login; locks the account when the threshold is reached. Once a lock has run out the
+   * count starts over, so locking the account again takes as many failures as the first time.
    * @param {string} id
    * @param {{ maxFailures: number, lockoutMs: number, now?: number }} o
    * @returns {{ failed_logins: number, locked_until: number|null }}
    */
   recordLoginFailure(id, { maxFailures, lockoutMs, now = Date.now() }) {
-    return /** @type {{ failed_logins: number, locked_until: number|null }[]} */ (this.stmt.loginFailed.all(maxFailures, now + lockoutMs, now, id))[0];
+    return /** @type {{ failed_logins: number, locked_until: number|null }[]} */ (this.stmt.loginFailed.all({ $max: maxFailures, $until: now + lockoutMs, $now: now, $id: id }))[0];
   }
 
   /**

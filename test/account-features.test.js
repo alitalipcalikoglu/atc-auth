@@ -28,6 +28,25 @@ test('lockout backstop: many addresses together still lock the account', async (
   await assert.rejects(t.service.login({ email: 'b@example.com', password: GOOD_PASSWORD }, at('192.0.2.200')), code('ACCOUNT_LOCKED'));
 });
 
+test('once the account-wide lock has run out, counting starts over', async () => {
+  const t = await testAuthService({ LOGIN_MAX_FAILURES: '3', LOGIN_MAX_FAILURES_TOTAL: '5', LOGIN_LOCKOUT_MIN: '10', LOGIN_REQUIRES_VERIFIED_EMAIL: 'false' });
+  const { user } = await t.service.register({ email: 'b@example.com', password: GOOD_PASSWORD }, ctx);
+  let n = 0;
+  const bad = () => assert.rejects(t.service.login({ email: 'b@example.com', password: 'nope nope nope nope' }, at(`192.0.2.${++n}`)), code('INVALID_CREDENTIALS'));
+  const owner = () => t.service.login({ email: 'b@example.com', password: GOOD_PASSWORD }, at('198.51.100.7'));
+  const locks = () => t.events.forUser(user.id, { limit: 100 }).filter((e) => e.type === 'account.locked').length;
+  for (let i = 0; i < 5; i += 1) await bad();
+  await assert.rejects(owner(), code('ACCOUNT_LOCKED'));
+  t.clock.now += 10 * 60_000 + 1;
+  for (let i = 0; i < 4; i += 1) await bad();
+  assert.equal(t.users.byId(user.id)?.failed_logins, 4);
+  assert.equal(locks(), 1, 'one wrong password after the lock does not lock again');
+  assert.ok((await owner()).tokens.accessToken);
+  for (let i = 0; i < 5; i += 1) await bad();
+  assert.equal(locks(), 2);
+  await assert.rejects(owner(), code('ACCOUNT_LOCKED'), 'the full count still locks');
+});
+
 test('sessions are capped per user: the least recently used one is signed out; a new device gets a notice, the first one does not', async () => {
   const t = await testAuthService({ MAX_SESSIONS: '2', LOGIN_REQUIRES_VERIFIED_EMAIL: 'false' });
   const { user } = await t.service.register({ email: 'c@example.com', password: GOOD_PASSWORD }, ctx);

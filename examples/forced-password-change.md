@@ -56,7 +56,7 @@ authcurl -X PATCH $AUTH/v1/users/usr_mgx1k2ab… -d '{ "mustChangePassword": fal
 
 ## Unlock
 
-An account that hit `LOGIN_MAX_FAILURES_TOTAL`, or whose owner is locked out from their own address, normally waits `LOGIN_LOCKOUT_MIN` (doubling per repeat). Support can clear it now:
+An account that hit `LOGIN_MAX_FAILURES_TOTAL`, or whose owner is locked out from their own address, normally waits `LOGIN_LOCKOUT_MIN` (doubling per repeat for an address, always the same for the account). Support can clear it now:
 
 ```bash
 authcurl -X POST $AUTH/v1/users/usr_mgx1k2ab…/unlock

@@ -54,7 +54,7 @@ scrypt with `N = 2^SCRYPT_LOG_N` (default 15, about 100 ms per check). Raising t
 
 ## Lockout is per address, with backoff
 
-Failures count per account **and client address** (the address the calling backend forwards as `X-Client-IP`). After `LOGIN_MAX_FAILURES` the address is locked for `LOGIN_LOCKOUT_MIN`; every repeat of the same address doubles the lock, up to a day. The owner signing in from another address is not affected, so a stranger who knows an email cannot lock it out for everyone. `LOGIN_MAX_FAILURES_TOTAL` (default 50) counts across all addresses and locks the account itself against a distributed attack. A successful sign-in clears the address's counter. `423 ACCOUNT_LOCKED` carries `Retry-After`.
+Failures count per account **and client address** (the address the calling backend forwards as `X-Client-IP`). After `LOGIN_MAX_FAILURES` the address is locked for `LOGIN_LOCKOUT_MIN`; every repeat of the same address doubles the lock, up to a day. The owner signing in from another address is not affected, so a stranger who knows an email cannot lock it out for everyone. `LOGIN_MAX_FAILURES_TOTAL` (default 50) counts across all addresses and locks the account itself for `LOGIN_LOCKOUT_MIN` against a distributed attack; when that lock ends, counting starts over. Wrong MFA codes count toward both. A successful sign-in clears the address's counter. `423 ACCOUNT_LOCKED` carries `Retry-After`.
 
 ## Session cap and new-device notice
 

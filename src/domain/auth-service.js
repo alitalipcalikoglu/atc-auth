@@ -246,7 +246,8 @@ export class AuthService {
 
   /**
    * Second step of a sign-in with MFA: the challenge from {@link login} and a TOTP or recovery code.
-   * Wrong codes count toward the same lockout as wrong passwords; a challenge allows five tries.
+   * Wrong codes count toward the same lockouts as wrong passwords, per address and account-wide; a
+   * challenge allows five tries. Only who knows the password gets this far.
    * With `rememberDevice` (and `MFA_REMEMBER_DAYS` > 0) the answer carries a device token that lets
    * this browser skip the code next time.
    * @param {{ mfaToken: string, code: string, rememberDevice?: boolean }} input
@@ -258,22 +259,19 @@ export class AuthService {
     const challenge = this.mfa.challenge(input.mfaToken, now);
     if (!challenge) throw new AuthError('INVALID_TOKEN', 'sign-in step expired; start again with the password');
     const user = this.#requireUser(challenge.user_id);
-    const addr = ctx.ip ?? 'unknown';
     this.#assertNotLocked(user, ctx, 'login.mfa_failed');
     this.#assertMaySignIn(user, ctx);
     const method = this.#checkSecondFactor(user.id, input.code, now);
     if (!method) {
       this.db.transaction(() => {
         this.mfa.failChallenge(challenge.token_hash);
-        const pair = this.guard.fail(user.id, addr, { maxFailures: this.options.loginMaxFailures, lockoutMs: this.options.lockoutMs }, now);
-        this.events.record({ userId: user.id, type: 'login.mfa_failed', ip: ctx.ip, meta: { reason: 'bad_code', failures: pair.failures } }, now);
-        if (pair.lockedUntil) this.events.record({ userId: user.id, type: 'account.locked', ip: ctx.ip, meta: { scope: 'address' } }, now);
+        this.#countFailure(user.id, ctx, 'login.mfa_failed', 'bad_code', now);
       });
       throw new AuthError('INVALID_MFA_CODE', 'the code is not valid');
     }
     this.db.transaction(() => {
       this.mfa.deleteChallenge(challenge.token_hash);
-      this.guard.clear(user.id, addr);
+      this.guard.clear(user.id, ctx.ip ?? 'unknown');
       if (method === 'recovery') this.events.record({ userId: user.id, type: 'mfa.recovery_code_used', ip: ctx.ip, meta: { left: this.mfa.recoveryCodesLeft(user.id) } }, now);
     });
     return this.#startSession(user, ctx, null, { method: `password+${method}`, remember: input.rememberDevice === true });
@@ -1272,11 +1270,23 @@ export class AuthService {
     try { await this.mailer.sendNotice({ to: user.email, name: user.name, kind, details: { ip: ctx.ip ?? '', ...details } }); } catch (err) { this.log.error({ err, userId: user.id }, `${kind} notice failed`); }
   }
 
-  /** A wrong second factor outside sign-in counts toward the same per-user/address lockout as a wrong password. @param {UserRow} user @param {Ctx} ctx @param {string} type @param {number} now @returns {never} */
+  /**
+   * Count a wrong password or code toward both lockouts, the one of this address and the account-wide
+   * one, and record it. Call it inside a transaction.
+   * @param {string} userId @param {Ctx} ctx @param {string} type @param {'bad_password'|'bad_code'} reason @param {number} now
+   */
+  #countFailure(userId, ctx, type, reason, now) {
+    const { loginMaxFailures, loginMaxFailuresTotal, lockoutMs } = this.options;
+    const pair = this.guard.fail(userId, ctx.ip ?? 'unknown', { maxFailures: loginMaxFailures, lockoutMs }, now);
+    const total = this.users.recordLoginFailure(userId, { maxFailures: loginMaxFailuresTotal, lockoutMs, now });
+    this.events.record({ userId, type, ip: ctx.ip, meta: { reason, failures: pair.failures } }, now);
+    if (pair.lockedUntil) this.events.record({ userId, type: 'account.locked', ip: ctx.ip, meta: { scope: 'address' } }, now);
+    if (total.locked_until) this.events.record({ userId, type: 'account.locked', ip: ctx.ip, meta: { scope: 'account' } }, now);
+  }
+
+  /** A wrong second factor outside sign-in (the password was right) counts like one at sign-in. @param {UserRow} user @param {Ctx} ctx @param {string} type @param {number} now @returns {never} */
   #failSecondFactor(user, ctx, type, now) {
-    const pair = this.guard.fail(user.id, ctx.ip ?? 'unknown', { maxFailures: this.options.loginMaxFailures, lockoutMs: this.options.lockoutMs }, now);
-    this.events.record({ userId: user.id, type, ip: ctx.ip, meta: { reason: 'bad_code', failures: pair.failures } }, now);
-    if (pair.lockedUntil) this.events.record({ userId: user.id, type: 'account.locked', ip: ctx.ip, meta: { scope: 'address' } }, now);
+    this.db.transaction(() => this.#countFailure(user.id, ctx, type, 'bad_code', now));
     throw new AuthError('INVALID_MFA_CODE', 'the code is not valid');
   }
 
@@ -1294,7 +1304,6 @@ export class AuthService {
    * @returns {Promise<UserRow>}
    */
   async #verifyCredentials(user, password, ctx, { failedEvent = 'login.failed' } = {}) {
-    const addr = ctx.ip ?? 'unknown';
     if (!user) {
       await this.#burnHash(password);
       this.events.record({ type: failedEvent, ip: ctx.ip, meta: { reason: 'unknown_email' } }, this.now());
@@ -1310,13 +1319,7 @@ export class AuthService {
     this.#assertNotLocked(current, ctx, failedEvent);
     const now = this.now();
     if (!ok) {
-      this.db.transaction(() => {
-        const pair = this.guard.fail(user.id, addr, { maxFailures: this.options.loginMaxFailures, lockoutMs: this.options.lockoutMs }, now);
-        const total = this.users.recordLoginFailure(user.id, { maxFailures: this.options.loginMaxFailuresTotal, lockoutMs: this.options.lockoutMs, now });
-        this.events.record({ userId: user.id, type: failedEvent, ip: ctx.ip, meta: { reason: 'bad_password', failures: pair.failures } }, now);
-        if (pair.lockedUntil) this.events.record({ userId: user.id, type: 'account.locked', ip: ctx.ip, meta: { scope: 'address' } }, now);
-        else if (total.locked_until) this.events.record({ userId: user.id, type: 'account.locked', ip: ctx.ip, meta: { scope: 'account' } }, now);
-      });
+      this.db.transaction(() => this.#countFailure(user.id, ctx, failedEvent, 'bad_password', now));
       throw new AuthError('INVALID_CREDENTIALS', 'email or password is incorrect');
     }
     return user;
