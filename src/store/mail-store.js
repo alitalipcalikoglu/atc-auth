@@ -20,6 +20,7 @@ export class MailStore {
       due: db.prepare(`SELECT ${C} FROM mail_queue WHERE next_at <= ? ORDER BY next_at, id LIMIT ?`),
       next: db.prepare('SELECT MIN(next_at) AS at FROM mail_queue'),
       begin: db.prepare('UPDATE mail_queue SET user_id = ?, attempts = attempts + 1, next_at = ? WHERE id = ?'),
+      postpone: db.prepare('UPDATE mail_queue SET next_at = ? WHERE id = ?'),
       remove: db.prepare('DELETE FROM mail_queue WHERE id = ?'),
       supersede: db.prepare('DELETE FROM mail_queue WHERE user_id = ? AND kind = ? AND id < ?'),
       cancel: db.prepare('DELETE FROM mail_queue WHERE user_id = ? AND kind = ?'),
@@ -41,6 +42,8 @@ export class MailStore {
   nextAt() { return /** @type {{ at: number|null }} */ (this.stmt.next.get()).at; }
   /** Count an attempt for the account behind the row; `nextAt` is when it runs again unless it is removed. @param {number} id @param {string} userId @param {number} nextAt */
   begin(id, userId, nextAt) { this.stmt.begin.run(userId, nextAt, id); }
+  /** Leave the row for later without counting an attempt. @param {number} id @param {number} nextAt */
+  postpone(id, nextAt) { this.stmt.postpone.run(nextAt, id); }
   /** @param {number} id */
   remove(id) { this.stmt.remove.run(id); }
   /** Drop earlier rows of the same kind and account: a newer request replaces them. @param {string} userId @param {MailKind} kind @param {number} id */

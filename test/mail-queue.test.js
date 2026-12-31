@@ -169,3 +169,36 @@ test('a queued mail for an address is not sent to someone who took the account o
   await t.mails.idle();
   assert.equal(sent(t, 'reset'), 0);
 });
+
+test('a corrected address gets its mail within the cooldown and replaces the link sent to the wrong one', async () => {
+  const t = await testAuthService({ RESEND_COOLDOWN_SEC: '60', LOGIN_REQUIRES_VERIFIED_EMAIL: 'false' });
+  const { user } = await t.service.register({ email: 'a@example.com', password: GOOD_PASSWORD }, ctx);
+  const ask = async (/** @type {string} */ newEmail) => { await t.service.requestEmailChange({ email: 'a@example.com', password: GOOD_PASSWORD, newEmail }, ctx); await t.mails.idle(); };
+  const to = () => t.mailer.sent.filter((m) => m.kind === 'change').map((m) => m.to);
+  await ask('typo@example.com');
+  const wrong = t.mailer.lastToken('change');
+  t.clock.now += 20_000;
+  await ask('right@example.com');
+  await ask('Right@example.com');
+  assert.deepEqual(to(), ['typo@example.com', 'right@example.com'], 'a repeat to the same address is still throttled');
+  await assert.rejects(t.service.confirmEmailChange(wrong, ctx), (/** @type {any} */ e) => e.code === 'INVALID_TOKEN');
+  await ask('typo@example.com');
+  assert.equal(to().length, 3, 'back to the first address: its link was replaced, so it gets a new one');
+  await ask('right@example.com');
+  assert.equal((await t.service.confirmEmailChange(t.mailer.lastToken('change'), ctx)).email, 'right@example.com');
+  assert.equal(t.users.byId(user.id)?.email, 'right@example.com');
+});
+
+test('address changes to many addresses wait for the cooldown; only the latest is mailed then', async () => {
+  const t = await testAuthService({ RESEND_COOLDOWN_SEC: '60', LOGIN_REQUIRES_VERIFIED_EMAIL: 'false' });
+  await t.service.register({ email: 'a@example.com', password: GOOD_PASSWORD }, ctx);
+  for (let i = 1; i <= MailQueue.MAX_CHANGES + 3; i += 1) {
+    await t.service.requestEmailChange({ email: 'a@example.com', password: GOOD_PASSWORD, newEmail: `n${i}@example.com` }, ctx);
+    await t.mails.idle();
+  }
+  assert.deepEqual([sent(t, 'change'), t.mails.mails.count()], [MailQueue.MAX_CHANGES, 1]);
+  t.clock.now += 60_001;
+  t.mails.wake();
+  await t.mails.idle();
+  assert.deepEqual([sent(t, 'change'), t.mailer.sent.at(-1)?.to, t.mails.mails.count()], [MailQueue.MAX_CHANGES + 1, `n${MailQueue.MAX_CHANGES + 3}@example.com`, 0]);
+});

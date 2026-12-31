@@ -871,7 +871,9 @@ paths:
       description: >-
         The user proves the password. A mail with a link goes to the NEW address; nothing changes until it is used.
         Always `202`, also when the new address is already taken (no hint; found out only after the answer). `401 INVALID_CREDENTIALS` for a wrong
-        email or password, `400 INVALID_ARGUMENT` when the new address equals the current one.
+        email or password, `400 INVALID_ARGUMENT` when the new address equals the current one. A repeat to the same
+        address within `RESEND_COOLDOWN_SEC` sends nothing; another address gets its own mail and the link sent
+        before stops working. After five mails within that time the latest request waits until it has passed.
       tags: [Users]
       x-stack-visibility: authenticated
       requestBody:

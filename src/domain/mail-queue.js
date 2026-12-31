@@ -27,6 +27,8 @@ export class MailQueue {
   static CONCURRENCY = 4;
   static RETRY_MIN_MS = 5_000;
   static RETRY_MAX_MS = 300_000;
+  /** Address changes of one account mailed within the cooldown; further ones wait for it to pass. */
+  static MAX_CHANGES = 5;
   /** Answers of notify that will not change for this one mail. */
   static PERMANENT = new Set([400, 413, 422]);
 
@@ -202,12 +204,17 @@ export class MailQueue {
       return null;
     }
     const user = this.#recipient(row);
-    if (!user || (row.attempts === 0 && this.#throttled(user.id, row.kind, now))) {
+    const turn = !user ? 'drop' : row.attempts === 0 ? this.#turn(user.id, row, now) : 'send';
+    if (!user || turn === 'drop') {
       this.mails.remove(id);
       return null;
     }
+    if (row.attempts === 0) this.mails.supersede(user.id, row.kind, id);
+    if (turn === 'wait') {
+      this.mails.postpone(id, now + this.options.resendCooldownMs);
+      return null;
+    }
     if (row.attempts === 0) {
-      this.mails.supersede(user.id, row.kind, id);
       this.events.record({ userId: user.id, type: MailQueue.#EVENTS[row.kind], ip: row.ip }, row.created_at);
     }
     this.mails.begin(id, user.id, now + Math.min(MailQueue.RETRY_MAX_MS, MailQueue.RETRY_MIN_MS * 2 ** Math.min(row.attempts, 10)));
@@ -229,9 +236,21 @@ export class MailQueue {
     return user.status === 'active' ? user : undefined;
   }
 
-  /** @param {string} userId @param {MailKind} kind @param {number} now */
-  #throttled(userId, kind, now) {
-    return this.options.resendCooldownMs > 0 && this.tokens.issuedSince(userId, kind, now - this.options.resendCooldownMs) > 0;
+  /**
+   * What the cooldown says about a request. A repeat is dropped: the mail it asks for just went out. An
+   * address change is a repeat only while the link sent to that same address is the open one; a corrected
+   * address gets its mail, and its link replaces the one sent to the wrong address. After a few of those
+   * the latest waits instead, so an account cannot be used to mail many strangers at once.
+   * @param {string} userId @param {MailRow} row @param {number} now
+   * @returns {'send'|'wait'|'drop'}
+   */
+  #turn(userId, row, now) {
+    const cooldown = this.options.resendCooldownMs;
+    if (cooldown <= 0) return 'send';
+    const issued = this.tokens.issuedSince(userId, row.kind, now - cooldown);
+    if (row.kind !== 'change_email') return issued > 0 ? 'drop' : 'send';
+    if (this.tokens.holdsSince(userId, row.kind, row.email, now - cooldown)) return 'drop';
+    return issued >= MailQueue.MAX_CHANGES ? 'wait' : 'send';
   }
 
   /** @param {MailKind} kind */

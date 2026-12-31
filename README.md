@@ -80,7 +80,7 @@ Errors are JSON: `{ "error": { "code", "message", "details?" } }`. `423` and `42
 | POST | `/v1/auth/introspect` | `{ accessToken }` → `{ active, claims?, reason? }`. |
 | POST | `/v1/auth/verify-email` | `{ token }` → `{ user }`. |
 | POST | `/v1/auth/verify-email/resend` | `{ email }` → `202`. The mail follows in the background; nothing is sent for unknown or verified emails or inside the per-user cooldown. |
-| POST | `/v1/auth/email/change` | `{ email, password, newEmail }` → `202`. The link goes to the new address. |
+| POST | `/v1/auth/email/change` | `{ email, password, newEmail }` → `202`. The link goes to the new address. A repeat to the same address inside `RESEND_COOLDOWN_SEC` sends nothing; another address gets its mail and the earlier link stops working. |
 | POST | `/v1/auth/email/confirm` | `{ token }` → `{ user }`. The address changes and counts as verified; the old address is told. |
 | POST | `/v1/auth/password/forgot` | `{ email }` → `202`. Always accepted; the mail follows in the background, none for unknown, disabled or throttled accounts. |
 | POST | `/v1/auth/password/reset` | `{ token, password }` → `{ user }`. Revokes all sessions, marks email verified. |
