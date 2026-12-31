@@ -38,13 +38,15 @@ test('Stage 4 migration v1 -> v2: an existing pre-outbox database gains the outb
     v1.prepare("INSERT INTO events (type, at) VALUES ('pre-upgrade', 0)").run();
     v1.close();
 
-    const v2 = new Database(path); // this checkout's real MIGRATIONS: v1 schema + v2 outbox + v3 guards + v4 MFA + v5 search/passkeys + v6 mail queue + v7 refresh-token families
+    const v2 = new Database(path); // this checkout's real MIGRATIONS: v1 schema + v2 outbox + v3 guards + v4 MFA + v5 search/passkeys + v6 mail queue + v7 refresh-token families + v8 list indexes
     assert.equal(v2.schemaVersion, Database.MIGRATIONS.length);
     assert.equal(/** @type {any} */ (v2.prepare("SELECT email FROM users WHERE id = 'u1'").get()).email, 'a@b.co', 'v1 data survived the upgrade');
     assert.equal(/** @type {any} */ (v2.prepare("SELECT COUNT(*) n FROM events").get()).n, 1);
     assert.equal(/** @type {any} */ (v2.prepare("SELECT COUNT(*) n FROM outbox").get()).n, 0, 'outbox table exists, empty (no historical events retrofitted into it)');
     v2.prepare("INSERT INTO outbox (id, at, payload) VALUES ('e1', 1, '{}')").run();
     assert.equal(/** @type {any} */ (v2.prepare("SELECT COUNT(*) n FROM outbox").get()).n, 1, 'usable immediately after the upgrade');
+    const indexes = /** @type {any[]} */ (v2.prepare("SELECT name, sql FROM sqlite_master WHERE name IN ('users_created', 'events_user') ORDER BY name").all()).map((r) => r.sql);
+    assert.deepEqual(indexes, ['CREATE INDEX events_user ON events (user_id, id DESC)', 'CREATE INDEX users_created ON users (created_at DESC, id DESC)']);
     v2.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });

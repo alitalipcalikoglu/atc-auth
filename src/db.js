@@ -245,5 +245,11 @@ export class Database extends CoreDatabase {
     ALTER TABLE sessions RENAME COLUMN previous_token_hash TO legacy_token_hash;
     UPDATE sessions SET family_key = lower(hex(randomblob(32))), legacy_token_hash = token_hash;
     `,
+    `
+    -- Both lists page by these columns; without them each page sorted the whole table or history.
+    CREATE INDEX users_created ON users (created_at DESC, id DESC);
+    DROP INDEX events_user;
+    CREATE INDEX events_user ON events (user_id, id DESC);
+    `,
   ];
 }

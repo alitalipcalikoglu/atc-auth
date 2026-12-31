@@ -16,8 +16,8 @@ export class UserStore {
       insert: db.prepare(`INSERT INTO users (id, email, name, password_hash, password_changed_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`),
       byId: db.prepare(`SELECT ${C} FROM users WHERE id = ?`),
       byEmail: db.prepare(`SELECT ${C} FROM users WHERE email = ?`),
-      list: db.prepare(`SELECT ${C} FROM users WHERE (created_at < ? OR (created_at = ? AND id < ?)) ORDER BY created_at DESC, id DESC LIMIT ?`),
-      search: db.prepare(`SELECT ${C} FROM users WHERE id IN (SELECT user_id FROM users_fts WHERE users_fts MATCH ?) AND (created_at < ? OR (created_at = ? AND id < ?)) ORDER BY created_at DESC, id DESC LIMIT ?`),
+      list: db.prepare(`SELECT ${C} FROM users WHERE (created_at, id) < (?, ?) ORDER BY created_at DESC, id DESC LIMIT ?`),
+      search: db.prepare(`SELECT ${C} FROM users WHERE id IN (SELECT user_id FROM users_fts WHERE users_fts MATCH ?) AND (created_at, id) < (?, ?) ORDER BY created_at DESC, id DESC LIMIT ?`),
       unlock: db.prepare(`UPDATE users SET failed_logins = 0, locked_until = NULL, updated_at = ? WHERE id = ?`),
       setMustChange: db.prepare(`UPDATE users SET must_change_password = ?, updated_at = ? WHERE id = ?`),
       count: db.prepare(`SELECT COUNT(*) AS n FROM users`),
@@ -72,7 +72,7 @@ export class UserStore {
    * @returns {UserRow[]}
    */
   list({ limit, before = { createdAt: Number.MAX_SAFE_INTEGER, id: '￿' } }) {
-    return /** @type {UserRow[]} */ (this.stmt.list.all(before.createdAt, before.createdAt, before.id, limit));
+    return /** @type {UserRow[]} */ (this.stmt.list.all(before.createdAt, before.id, limit));
   }
 
   /**
@@ -84,7 +84,7 @@ export class UserStore {
    */
   search(q, { limit, before = { createdAt: Number.MAX_SAFE_INTEGER, id: '￿' } }) {
     const phrase = `"${q.trim().replace(/"/g, '""')}"`;
-    return /** @type {UserRow[]} */ (this.stmt.search.all(phrase, before.createdAt, before.createdAt, before.id, limit));
+    return /** @type {UserRow[]} */ (this.stmt.search.all(phrase, before.createdAt, before.id, limit));
   }
 
   /** Clear the account-wide failure counter and lock. @param {string} id @param {number} [now] */

@@ -34,9 +34,9 @@ security log, append-only within this service; not the same table as the central
 writes into `events` gets a matching row here, in the same transaction; a background loop drains it to
 the audit service, see "Audit events" in README.md. Without `AUDIT_URL` nothing is written here and rows
 left from an earlier configuration go after `EVENT_RETENTION_DAYS`), `mail_queue` (requested link mails:
-kind, address, requester, attempts; never a token, which is made at delivery and stored hashed). Standard migration mechanism (`user_version`, WAL); 7 migrations
+kind, address, requester, attempts; never a token, which is made at delivery and stored hashed). Standard migration mechanism (`user_version`, WAL); 8 migrations
 (v1 base schema, v2 the `outbox` table, v3 email change, per-address lockouts and sign-in devices, v4 MFA and password history, v5 forced
-change, search, remembered devices and passkeys, v6 the `mail_queue` table, v7 the refresh-token family key), applied in order on start; a
+change, search, remembered devices and passkeys, v6 the `mail_queue` table, v7 the refresh-token family key, v8 indexes for the user and event lists), applied in order on start; a
 database with data is snapshotted (`<path>.pre-v<n>-<timestamp>`) before the first pending one.
 
 ## Health endpoint
@@ -95,7 +95,7 @@ retried as if idempotent — it revokes the whole session and is recorded as a
 `session.reuse_detected` failure event. Action tokens (verify/reset) are single-use, enforced by a
 conditional `UPDATE ... WHERE used_at IS NULL`.
 
-`POST /v1/users` and `POST /v1/users/:id/anonymize` accept an optional `Idempotency-Key` header
+`POST /v1/users`, `POST /v1/users/:id/anonymize` and `POST /v1/users/:id/unlock` accept an optional `Idempotency-Key` header
 (`@atc-web/atc-service-core/idempotency`, v1.30): a repeat with the same key, caller and body replays
 the stored 2xx answer with `Idempotent-Replayed: true`; the same key with another body is
 `409 IDEMPOTENCY_MISMATCH`. Routes that answer with tokens, TOTP secrets or recovery codes never

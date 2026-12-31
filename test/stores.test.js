@@ -120,3 +120,16 @@ test('ActionTokenStore.peek reads without consuming', () => {
   assert.ok(tokens.consume(t, 'reset_password', 10));
   assert.equal(tokens.peek(t, 'reset_password', 10), undefined, 'consumed');
 });
+
+test('the users list and a user\'s events page through an index, without sorting', () => {
+  const db = testDb();
+  const plan = (/** @type {import('node:sqlite').StatementSync} */ stmt, /** @type {number} */ params) => /** @type {any[]} */ (db.prepare(`EXPLAIN QUERY PLAN ${stmt.sourceSQL}`).all(...Array(params).fill(1))).map((r) => r.detail).join(' | ');
+  const list = plan(new UserStore(db).stmt.list, 3);
+  assert.match(list, /USING INDEX users_created \(\(created_at,id\)<\(\?,\?\)\)/);
+  const events = plan(new EventStore(db, testOutbox(db), null).stmt.forUser, 3);
+  assert.match(events, /USING INDEX events_user \(user_id=\? AND id<\?\)/);
+  const search = plan(new UserStore(db).stmt.search, 4);
+  assert.match(search, /users_fts/);
+  for (const p of [list, events]) assert.doesNotMatch(p, /TEMP B-TREE/);
+  assert.doesNotMatch(search, /SCAN users(?!_fts)/, 'a search starts from its matches, not from the whole list');
+});
