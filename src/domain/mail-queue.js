@@ -211,6 +211,8 @@ export class MailQueue {
     const user = this.#recipient(row);
     const turn = !user ? 'drop' : row.attempts === 0 ? this.#turn(user.id, row, now) : 'send';
     if (!user || turn === 'drop') {
+      // The link of the address asked for now is open already; one still waiting to go elsewhere must not replace it.
+      if (user && row.kind === 'change_email') this.mails.supersedeOthers(user.id, row.kind, id, row.email);
       this.mails.remove(id);
       return null;
     }

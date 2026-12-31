@@ -19,7 +19,7 @@ export class SessionStore {
     this.stmt = {
       insert: db.prepare(`INSERT INTO sessions (id, user_id, token_hash, family_key, created_at, last_used_at, expires_at, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`),
       byId: db.prepare(`SELECT ${C} FROM sessions WHERE id = ?`),
-      byTokenHash: db.prepare(`SELECT ${C} FROM sessions WHERE token_hash = ? OR legacy_token_hash = ?`),
+      byTokenHash: db.prepare(`SELECT ${C} FROM sessions WHERE token_hash = ?1 OR legacy_token_hash = ?1 OR previous_token_hash = ?1`),
       rotate: db.prepare(`UPDATE sessions SET token_hash = ?, last_used_at = ?, ip = COALESCE(?, ip), user_agent = COALESCE(?, user_agent) WHERE id = ? AND revoked_at IS NULL`),
       revoke: db.prepare(`UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`),
       extend: db.prepare(`UPDATE sessions SET expires_at = ? WHERE id = ? AND revoked_at IS NULL AND expires_at < ?`),
@@ -59,7 +59,7 @@ export class SessionStore {
    */
   findByToken(token) {
     const hash = OpaqueToken.hash(token);
-    const session = /** @type {SessionRow|undefined} */ (this.stmt.byTokenHash.get(hash, hash));
+    const session = /** @type {SessionRow|undefined} */ (this.stmt.byTokenHash.get(hash));
     if (session) return { session, current: session.token_hash === hash };
     const id = RefreshToken.sessionId(token);
     const named = id === null ? undefined : this.byId(id);

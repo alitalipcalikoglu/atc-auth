@@ -23,6 +23,7 @@ export class MailStore {
       postpone: db.prepare('UPDATE mail_queue SET next_at = ? WHERE id = ?'),
       remove: db.prepare('DELETE FROM mail_queue WHERE id = ?'),
       supersede: db.prepare('DELETE FROM mail_queue WHERE user_id = ? AND kind = ? AND id < ?'),
+      supersedeOthers: db.prepare('DELETE FROM mail_queue WHERE user_id = ? AND kind = ? AND id < ? AND email <> ?'),
       cancel: db.prepare('DELETE FROM mail_queue WHERE user_id = ? AND kind = ?'),
       about: db.prepare(`SELECT ${C} FROM mail_queue WHERE user_id = ? OR (user_id IS NULL AND email = ?) ORDER BY id DESC`),
       forget: db.prepare('DELETE FROM mail_queue WHERE user_id = ? OR email = ?'),
@@ -49,6 +50,8 @@ export class MailStore {
   remove(id) { this.stmt.remove.run(id); }
   /** Drop earlier rows of the same kind and account: a newer request replaces them. @param {string} userId @param {MailKind} kind @param {number} id */
   supersede(userId, kind, id) { this.stmt.supersede.run(userId, kind, id); }
+  /** The same, but a mail to this very address stays: it is still being delivered. @param {string} userId @param {MailKind} kind @param {number} id @param {string} email */
+  supersedeOthers(userId, kind, id, email) { this.stmt.supersedeOthers.run(userId, kind, id, email); }
   /** @param {string} userId @param {MailKind} kind */
   cancel(userId, kind) { this.stmt.cancel.run(userId, kind); }
   /** A person's rows; one another account asked for to this address is not theirs. @param {string} userId @param {string} email @returns {MailRow[]} */

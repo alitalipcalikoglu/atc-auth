@@ -63,7 +63,8 @@ test('migration v6 -> v7: a session from before keeps its token, which is still 
     const v6 = new V6Only(path);
     v6.prepare("INSERT INTO users (id,email,password_hash,password_changed_at,created_at,updated_at) VALUES ('u1','a@b.co','h',0,0,0)").run();
     const old = [OpaqueToken.generate(), OpaqueToken.generate()];
-    old.forEach((t, i) => v6.prepare("INSERT INTO sessions (id,user_id,token_hash,previous_token_hash,created_at,last_used_at,expires_at) VALUES (?,'u1',?,?,0,0,9e15)").run(`ses_${i}`, t.hash, `before-${i}`));
+    const before = [OpaqueToken.generate(), OpaqueToken.generate()];
+    old.forEach((t, i) => v6.prepare("INSERT INTO sessions (id,user_id,token_hash,previous_token_hash,created_at,last_used_at,expires_at) VALUES (?,'u1',?,?,0,0,9e15)").run(`ses_${i}`, t.hash, before[i].hash));
     v6.close();
 
     const db = new Database(path);
@@ -71,6 +72,10 @@ test('migration v6 -> v7: a session from before keeps its token, which is still 
     assert.deepEqual(old.map((t) => sessions.findByToken(t.token)?.current), [true, true]);
     const keys = old.map((_, i) => String(sessions.byId(`ses_${i}`)?.family_key));
     assert.ok(keys.every((k) => /^[0-9a-f]{64}$/.test(k)) && keys[0] !== keys[1], 'each session has its own key');
+    for (const check of [0, 1]) {
+      assert.deepEqual(before.map((t) => [sessions.findByToken(t.token)?.session.id, sessions.findByToken(t.token)?.current]), [['ses_0', false], ['ses_1', false]], `the token replaced before the upgrade is still a replay (${check})`);
+      if (check === 0) sessions.rotate('ses_1');
+    }
     const next = sessions.rotate('ses_0');
     sessions.rotate('ses_0');
     for (const token of [old[0].token, next]) assert.deepEqual([sessions.findByToken(token)?.session.id, sessions.findByToken(token)?.current], ['ses_0', false]);

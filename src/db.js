@@ -240,9 +240,11 @@ export class Database extends CoreDatabase {
     `
     -- Refresh tokens carry a MAC made with a key of their session, so every earlier one is recognised
     -- without a row of its own (see RefreshToken). "legacy_token_hash" holds the token a session had
-    -- before this version, which carries none; it stays until the session ends and is never set again.
+    -- before this version, which carries none, and "previous_token_hash" the one before that; both stay
+    -- until the session ends and are never set again.
     ALTER TABLE sessions ADD COLUMN family_key TEXT NOT NULL DEFAULT '';
-    ALTER TABLE sessions RENAME COLUMN previous_token_hash TO legacy_token_hash;
+    ALTER TABLE sessions ADD COLUMN legacy_token_hash TEXT;
+    CREATE UNIQUE INDEX sessions_legacy_token ON sessions (legacy_token_hash) WHERE legacy_token_hash IS NOT NULL;
     UPDATE sessions SET family_key = lower(hex(randomblob(32))), legacy_token_hash = token_hash;
     `,
     `

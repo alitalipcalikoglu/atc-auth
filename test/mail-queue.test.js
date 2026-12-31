@@ -202,3 +202,21 @@ test('address changes to many addresses wait for the cooldown; only the latest i
   await t.mails.idle();
   assert.deepEqual([sent(t, 'change'), t.mailer.sent.at(-1)?.to, t.mails.mails.count()], [MailQueue.MAX_CHANGES + 1, `n${MailQueue.MAX_CHANGES + 3}@example.com`, 0]);
 });
+
+test('address changes: going back to the address whose link is open takes back the one still waiting', async () => {
+  const t = await testAuthService({ RESEND_COOLDOWN_SEC: '60', LOGIN_REQUIRES_VERIFIED_EMAIL: 'false' });
+  await t.service.register({ email: 'a@example.com', password: GOOD_PASSWORD }, ctx);
+  const ask = async (/** @type {string} */ newEmail) => {
+    await t.service.requestEmailChange({ email: 'a@example.com', password: GOOD_PASSWORD, newEmail }, ctx);
+    await t.mails.idle();
+  };
+  for (let i = 1; i <= MailQueue.MAX_CHANGES; i += 1) await ask(`n${i}@example.com`);
+  await ask('typo@example.com');
+  assert.equal(t.mails.mails.count(), 1, 'the sixth address waits');
+  await ask(`n${MailQueue.MAX_CHANGES}@example.com`);
+  assert.equal(t.mails.mails.count(), 0);
+  t.clock.now += 60_001;
+  t.mails.wake();
+  await t.mails.idle();
+  assert.ok(!t.mailer.sent.some((m) => m.to === 'typo@example.com'), 'the withdrawn address is never mailed');
+});
