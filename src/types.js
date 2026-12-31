@@ -120,12 +120,14 @@
  */
 
 /**
- * A refresh-token family. `token_hash` is the currently valid refresh token.
+ * A refresh-token family. `token_hash` is the currently valid refresh token, `family_key` recognises the
+ * earlier ones, `legacy_token_hash` is the last token issued before tokens carried a MAC.
  * @typedef {object} SessionRow
  * @property {string} id
  * @property {string} user_id
  * @property {string} token_hash
- * @property {string|null} previous_token_hash
+ * @property {string|null} legacy_token_hash
+ * @property {string} family_key
  * @property {number} created_at
  * @property {number} last_used_at
  * @property {number} expires_at

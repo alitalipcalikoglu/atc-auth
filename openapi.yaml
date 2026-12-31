@@ -598,7 +598,7 @@ paths:
       operationId: atc-auth.refresh
       summary: Rotate a refresh token
       description: >-
-        A refresh token that has already been rotated (replayed) revokes the whole session
+        Any refresh token of the session handed out before the current one (replayed) revokes the whole session
         (`TOKEN_REUSED`) — this is a reuse-detection signal, not a benign retry.
       tags: [Authentication]
       x-stack-visibility: authenticated
@@ -617,7 +617,7 @@ paths:
         "401":
           description: >-
             UNAUTHORIZED (API key), INVALID_TOKEN (unknown, revoked, or expired refresh token), or
-            TOKEN_REUSED (an already-rotated token was replayed; the session is revoked as a
+            TOKEN_REUSED (an earlier token of the session was replayed; the session is revoked as a
             side effect).
           content:
             application/json:
@@ -1532,7 +1532,7 @@ components:
         tokenType: { type: string, const: Bearer }
         accessToken: { type: string, description: "ES256 JWT." }
         accessTokenExpiresAt: { type: string, format: date-time }
-        refreshToken: { type: string, description: "Opaque token." }
+        refreshToken: { type: string, maxLength: 128, description: "Opaque token." }
         refreshTokenExpiresAt: { type: string, format: date-time }
         sessionId: { type: string, pattern: "^ses_[0-9a-z]{6,12}[0-9a-f]{16}$" }
 

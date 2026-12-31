@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 
 /**
- * High-entropy bearer secrets (refresh, verify, reset). Only the SHA-256 hash is stored;
+ * High-entropy bearer secrets (verify, reset, …). Only the SHA-256 hash is stored;
  * the plaintext is shown to the caller once.
  */
 export class OpaqueToken {

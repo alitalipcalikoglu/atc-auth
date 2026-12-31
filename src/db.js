@@ -237,5 +237,13 @@ export class Database extends CoreDatabase {
     CREATE INDEX mail_queue_next ON mail_queue (next_at);
     CREATE INDEX mail_queue_user ON mail_queue (user_id, kind);
     `,
+    `
+    -- Refresh tokens carry a MAC made with a key of their session, so every earlier one is recognised
+    -- without a row of its own (see RefreshToken). "legacy_token_hash" holds the token a session had
+    -- before this version, which carries none; it stays until the session ends and is never set again.
+    ALTER TABLE sessions ADD COLUMN family_key TEXT NOT NULL DEFAULT '';
+    ALTER TABLE sessions RENAME COLUMN previous_token_hash TO legacy_token_hash;
+    UPDATE sessions SET family_key = lower(hex(randomblob(32))), legacy_token_hash = token_hash;
+    `,
   ];
 }

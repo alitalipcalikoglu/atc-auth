@@ -27,16 +27,16 @@ MFA/WebAuthn/OIDC federation, authorization/roles (callers own that).
 
 ## Persistence
 
-SQLite (`DB_PATH`): `users` (email `UNIQUE`), `sessions` (refresh-token hash `UNIQUE`, previous-hash
-`UNIQUE` for rotation), `action_tokens` (verify/reset, hashed, single-use), `events` (per-user
+SQLite (`DB_PATH`): `users` (email `UNIQUE`), `sessions` (refresh-token hash `UNIQUE`, the key
+that recognises earlier tokens of the session), `action_tokens` (verify/reset, hashed, single-use), `events` (per-user
 security log, append-only within this service; not the same table as the central `atc-audit` service),
 `outbox` (Stage 4: `id`/`at`/`payload`/`sent_at` — with `AUDIT_URL` set, every row `EventStore.record()`
 writes into `events` gets a matching row here, in the same transaction; a background loop drains it to
 the audit service, see "Audit events" in README.md. Without `AUDIT_URL` nothing is written here and rows
 left from an earlier configuration go after `EVENT_RETENTION_DAYS`), `mail_queue` (requested link mails:
-kind, address, requester, attempts; never a token, which is made at delivery and stored hashed). Standard migration mechanism (`user_version`, WAL); 6 migrations
+kind, address, requester, attempts; never a token, which is made at delivery and stored hashed). Standard migration mechanism (`user_version`, WAL); 7 migrations
 (v1 base schema, v2 the `outbox` table, v3 email change, per-address lockouts and sign-in devices, v4 MFA and password history, v5 forced
-change, search, remembered devices and passkeys, v6 the `mail_queue` table), applied in order on start; a
+change, search, remembered devices and passkeys, v6 the `mail_queue` table, v7 the refresh-token family key), applied in order on start; a
 database with data is snapshotted (`<path>.pre-v<n>-<timestamp>`) before the first pending one.
 
 ## Health endpoint
@@ -90,7 +90,7 @@ same id, next tick; the audit service's `UNIQUE(source, client_id)` makes that r
 Registration is guarded by the `users.email` `UNIQUE` constraint (a race between two concurrent
 registrations for the same email is resolved by the database, not by an application-level check —
 the TOCTOU check before hashing is a fast-path only). Refresh-token rotation is the safety-critical
-idempotency case: presenting an already-rotated (previous) token is treated as **reuse**, not
+idempotency case: presenting any earlier token of a session is treated as **reuse**, not
 retried as if idempotent — it revokes the whole session and is recorded as a
 `session.reuse_detected` failure event. Action tokens (verify/reset) are single-use, enforced by a
 conditional `UPDATE ... WHERE used_at IS NULL`.
@@ -158,7 +158,8 @@ Passwords: scrypt, cost configurable (`SCRYPT_LOG_N`, default 15, min 14). Login
 email burns CPU at the **same** configured cost as a real check, since Stage 0
 (`PasswordHasher.dummyHash(logN)`), closing a timing side-channel that previously used a hardcoded
 lower cost regardless of configuration. Refresh tokens: opaque, only their SHA-256 hash stored,
-rotated on every use, reuse of a superseded token revokes the whole session. Action tokens: hashed,
+rotated on every use, reuse of any superseded token revokes the whole session (each carries a MAC under a
+key of its session; that key is stored and only recognises past tokens, it does not make a valid one). Action tokens: hashed,
 single-use, issuing a new one invalidates earlier ones of the same purpose, and every change to a password,
 address, MFA or the right to sign in spends the outstanding ones in its own transaction. Decisions made on
 a slow password hash are re-checked against the account inside the writing transaction. Account lockout after

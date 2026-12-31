@@ -41,7 +41,7 @@ test('UserStore normalises email, paginates and tracks login failures with locko
   assert.equal(users.remove(u.id), false);
 });
 
-test('SessionStore rotates tokens, detects previous-token replay and revokes', () => {
+test('SessionStore rotates tokens, detects the replay of any earlier token and revokes', () => {
   const db = testDb();
   const users = new UserStore(db);
   const sessions = new SessionStore(db);
@@ -55,10 +55,10 @@ test('SessionStore rotates tokens, detects previous-token replay and revokes', (
   assert.notEqual(next, refreshToken);
   assert.equal(sessions.findByToken(next)?.current, true);
   assert.equal(sessions.findByToken(refreshToken)?.current, false, 'old token still resolves for reuse detection');
-  assert.equal(sessions.byId(session.id)?.previous_token_hash, OpaqueToken.hash(refreshToken));
+  assert.equal(sessions.byId(session.id)?.token_hash, OpaqueToken.hash(next));
 
   const third = sessions.rotate(session.id, { now: 20 });
-  assert.equal(sessions.findByToken(refreshToken), undefined, 'only one generation back is kept');
+  for (const old of [refreshToken, next]) assert.deepEqual([sessions.findByToken(old)?.session.id, sessions.findByToken(old)?.current], [session.id, false], 'every generation back is recognised');
   assert.equal(sessions.findByToken(third)?.current, true);
 
   assert.equal(sessions.activeForUser(u.id, 500).length, 1);

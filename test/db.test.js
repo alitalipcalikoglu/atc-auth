@@ -3,7 +3,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { OpaqueToken } from '../src/crypto/opaque-token.js';
 import { Database } from '../src/db.js';
+import { SessionStore } from '../src/store/session-store.js';
 
 test('Database applies migrations once and enforces foreign keys', () => {
   const db = new Database(':memory:');
@@ -36,14 +38,41 @@ test('Stage 4 migration v1 -> v2: an existing pre-outbox database gains the outb
     v1.prepare("INSERT INTO events (type, at) VALUES ('pre-upgrade', 0)").run();
     v1.close();
 
-    const v2 = new Database(path); // this checkout's real MIGRATIONS: v1 schema + v2 outbox + v3 guards + v4 MFA + v5 search/passkeys + v6 mail queue
-    assert.equal(v2.schemaVersion, 6);
+    const v2 = new Database(path); // this checkout's real MIGRATIONS: v1 schema + v2 outbox + v3 guards + v4 MFA + v5 search/passkeys + v6 mail queue + v7 refresh-token families
+    assert.equal(v2.schemaVersion, Database.MIGRATIONS.length);
     assert.equal(/** @type {any} */ (v2.prepare("SELECT email FROM users WHERE id = 'u1'").get()).email, 'a@b.co', 'v1 data survived the upgrade');
     assert.equal(/** @type {any} */ (v2.prepare("SELECT COUNT(*) n FROM events").get()).n, 1);
     assert.equal(/** @type {any} */ (v2.prepare("SELECT COUNT(*) n FROM outbox").get()).n, 0, 'outbox table exists, empty (no historical events retrofitted into it)');
     v2.prepare("INSERT INTO outbox (id, at, payload) VALUES ('e1', 1, '{}')").run();
     assert.equal(/** @type {any} */ (v2.prepare("SELECT COUNT(*) n FROM outbox").get()).n, 1, 'usable immediately after the upgrade');
     v2.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('migration v6 -> v7: a session from before keeps its token, which is still recognised after any number of refreshes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'auth-db-v6v7-'));
+  const path = join(dir, 'auth.db');
+  try {
+    class V6Only extends Database {
+      static MIGRATIONS = Database.MIGRATIONS.slice(0, 6);
+    }
+    const v6 = new V6Only(path);
+    v6.prepare("INSERT INTO users (id,email,password_hash,password_changed_at,created_at,updated_at) VALUES ('u1','a@b.co','h',0,0,0)").run();
+    const old = [OpaqueToken.generate(), OpaqueToken.generate()];
+    old.forEach((t, i) => v6.prepare("INSERT INTO sessions (id,user_id,token_hash,previous_token_hash,created_at,last_used_at,expires_at) VALUES (?,'u1',?,?,0,0,9e15)").run(`ses_${i}`, t.hash, `before-${i}`));
+    v6.close();
+
+    const db = new Database(path);
+    const sessions = new SessionStore(db);
+    assert.deepEqual(old.map((t) => sessions.findByToken(t.token)?.current), [true, true]);
+    const keys = old.map((_, i) => String(sessions.byId(`ses_${i}`)?.family_key));
+    assert.ok(keys.every((k) => /^[0-9a-f]{64}$/.test(k)) && keys[0] !== keys[1], 'each session has its own key');
+    const next = sessions.rotate('ses_0');
+    sessions.rotate('ses_0');
+    for (const token of [old[0].token, next]) assert.deepEqual([sessions.findByToken(token)?.session.id, sessions.findByToken(token)?.current], ['ses_0', false]);
+    db.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

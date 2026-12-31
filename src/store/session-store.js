@@ -1,24 +1,26 @@
 import { Ids } from '@atc-web/atc-service-core/ids';
 import { OpaqueToken } from '../crypto/opaque-token.js';
+import { RefreshToken } from '../crypto/refresh-token.js';
 
 /** @typedef {import('../db.js').Database} Database */
 /** @typedef {import('../types.js').SessionRow} SessionRow */
 
 /**
- * Refresh-token families. Each row holds the hash of the one currently valid refresh token;
- * rotation moves it to `previous_token_hash` so a replay of the old token is detectable.
+ * Refresh-token families. Each row holds the hash of the one currently valid refresh token
+ * and the key that recognises every earlier one, so a replay is detectable however often the session
+ * was refreshed since, in constant space.
  */
 export class SessionStore {
-  static COLUMNS = 'id, user_id, token_hash, previous_token_hash, created_at, last_used_at, expires_at, revoked_at, ip, user_agent';
+  static COLUMNS = 'id, user_id, token_hash, legacy_token_hash, family_key, created_at, last_used_at, expires_at, revoked_at, ip, user_agent';
 
   /** @param {Database} db */
   constructor(db) {
     const C = SessionStore.COLUMNS;
     this.stmt = {
-      insert: db.prepare(`INSERT INTO sessions (id, user_id, token_hash, created_at, last_used_at, expires_at, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`),
+      insert: db.prepare(`INSERT INTO sessions (id, user_id, token_hash, family_key, created_at, last_used_at, expires_at, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`),
       byId: db.prepare(`SELECT ${C} FROM sessions WHERE id = ?`),
-      byTokenHash: db.prepare(`SELECT ${C} FROM sessions WHERE token_hash = ? OR previous_token_hash = ?`),
-      rotate: db.prepare(`UPDATE sessions SET previous_token_hash = token_hash, token_hash = ?, last_used_at = ?, ip = COALESCE(?, ip), user_agent = COALESCE(?, user_agent) WHERE id = ? AND revoked_at IS NULL`),
+      byTokenHash: db.prepare(`SELECT ${C} FROM sessions WHERE token_hash = ? OR legacy_token_hash = ?`),
+      rotate: db.prepare(`UPDATE sessions SET token_hash = ?, last_used_at = ?, ip = COALESCE(?, ip), user_agent = COALESCE(?, user_agent) WHERE id = ? AND revoked_at IS NULL`),
       revoke: db.prepare(`UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`),
       extend: db.prepare(`UPDATE sessions SET expires_at = ? WHERE id = ? AND revoked_at IS NULL AND expires_at < ?`),
       revokeAllForUser: db.prepare(`UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`),
@@ -37,8 +39,9 @@ export class SessionStore {
    */
   create({ userId, ttlMs, ip = null, userAgent = null }, now = Date.now()) {
     const id = Ids.create('ses');
-    const { token, hash } = OpaqueToken.generate();
-    this.stmt.insert.run(id, userId, hash, now, now, now + ttlMs, ip, userAgent);
+    const key = RefreshToken.newKey();
+    const { token, hash } = RefreshToken.issue(id, key);
+    this.stmt.insert.run(id, userId, hash, key, now, now, now + ttlMs, ip, userAgent);
     return { session: /** @type {SessionRow} */ (this.stmt.byId.get(id)), refreshToken: token };
   }
 
@@ -48,14 +51,18 @@ export class SessionStore {
   }
 
   /**
-   * Look up by a presented refresh token (current or previous).
+   * Look up by a presented refresh token: the current one or any the session handed out before. A token
+   * that only names a session (ids are no secret) finds nothing.
    * @param {string} token
    * @returns {{ session: SessionRow, current: boolean }|undefined}
    */
   findByToken(token) {
     const hash = OpaqueToken.hash(token);
     const session = /** @type {SessionRow|undefined} */ (this.stmt.byTokenHash.get(hash, hash));
-    return session ? { session, current: session.token_hash === hash } : undefined;
+    if (session) return { session, current: session.token_hash === hash };
+    const id = RefreshToken.sessionId(token);
+    const named = id === null ? undefined : this.byId(id);
+    return named && RefreshToken.isGenuine(token, named.family_key) ? { session: named, current: false } : undefined;
   }
 
   /**
@@ -65,7 +72,9 @@ export class SessionStore {
    * @returns {string}
    */
   rotate(id, { ip = null, userAgent = null, now = Date.now() } = {}) {
-    const { token, hash } = OpaqueToken.generate();
+    const session = this.byId(id);
+    if (!session) throw new Error('rotate: session missing or revoked');
+    const { token, hash } = RefreshToken.issue(id, session.family_key);
     const res = this.stmt.rotate.run(hash, now, ip, userAgent, id);
     if (res.changes !== 1) throw new Error('rotate: session missing or revoked');
     return token;

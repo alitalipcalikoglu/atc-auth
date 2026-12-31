@@ -337,7 +337,8 @@ export class AuthService {
   }
 
   /**
-   * Rotate a refresh token. A replayed (already rotated) token revokes the whole session. With
+   * Rotate a refresh token. A replayed token, any the session handed out
+   * before the current one, revokes the whole session. With
    * `sessionSliding` the session's expiry moves to now + refresh TTL, never past sign-in +
    * `sessionMaxLifetimeMs`; otherwise it keeps the expiry set at sign-in (the default).
    * @param {string} refreshToken

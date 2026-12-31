@@ -142,6 +142,55 @@ test('refresh rotates tokens, replay revokes the session, logout and introspecti
   await rejectsWith(t.service.refresh(fourth.tokens.refreshToken, ctx), 'INVALID_TOKEN');
 });
 
+test('the replay of any earlier refresh token ends the session, however many refreshes ago it was handed out', async () => {
+  const t = await testAuthService();
+  const { user } = await t.service.register({ email: 'a@example.com', password: GOOD_PASSWORD }, ctx);
+  const login = () => t.service.login({ email: 'a@example.com', password: GOOD_PASSWORD }, ctx);
+  const reused = () => t.events.forUser(user.id, { limit: 100 }).filter((e) => e.type === 'session.reuse_detected').length;
+  for (const refreshes of [1, 2, 7]) {
+    const other = await login();
+    const first = (await login()).tokens.refreshToken;
+    let last = first;
+    for (let i = 0; i < refreshes; i++) last = (await t.service.refresh(last, ctx)).tokens.refreshToken;
+    const before = reused();
+    await rejectsWith(t.service.refresh(first, ctx), 'TOKEN_REUSED');
+    await rejectsWith(t.service.refresh(last, ctx), 'INVALID_TOKEN');
+    await rejectsWith(t.service.refresh(first, ctx), 'INVALID_TOKEN');
+    assert.equal(reused(), before + 1, 'recorded once');
+    await t.service.refresh(other.tokens.refreshToken, ctx); // the user's other session goes on
+  }
+
+  // Two refreshes with one token at the same time: one wins, the other is a replay.
+  const { tokens } = await login();
+  const both = await Promise.allSettled([t.service.refresh(tokens.refreshToken, ctx), t.service.refresh(tokens.refreshToken, ctx)]);
+  assert.deepEqual(both.map((r) => (r.status === 'rejected' ? r.reason.code : 'ok')).sort(), ['INVALID_TOKEN', 'TOKEN_REUSED']);
+
+  // Signing out with an old copy of the token ends the session too.
+  const out = await login();
+  const newer = await t.service.refresh((await t.service.refresh(out.tokens.refreshToken, ctx)).tokens.refreshToken, ctx);
+  t.service.logout(out.tokens.refreshToken, ctx);
+  await rejectsWith(t.service.refresh(newer.tokens.refreshToken, ctx), 'INVALID_TOKEN');
+});
+
+test('a made-up refresh token that names a session neither refreshes nor ends it', async () => {
+  const t = await testAuthService();
+  await t.service.register({ email: 'a@example.com', password: GOOD_PASSWORD }, ctx);
+  const login = () => t.service.login({ email: 'a@example.com', password: GOOD_PASSWORD }, ctx);
+  const { tokens } = await login();
+  const other = (await login()).tokens;
+  const [id, random, mac] = tokens.refreshToken.split('.');
+  assert.equal(id, tokens.sessionId);
+  assert.ok(tokens.refreshToken.length <= 128, 'fits the request schema');
+  const [, , otherMac] = other.refreshToken.split('.');
+  const filler = 'A'.repeat(43);
+  for (const forged of [id, `${id}.`, `${id}.${random}`, `${id}.${filler}.${mac}`, `${id}.${random}.${filler}`, `${id}.${random}.${otherMac}`, `${other.sessionId}.${random}.${mac}`, `ses_none.${random}.${mac}`, `${tokens.refreshToken}\n`]) {
+    await rejectsWith(t.service.refresh(forged, ctx), 'INVALID_TOKEN');
+    t.service.logout(forged, ctx);
+  }
+  await t.service.refresh(tokens.refreshToken, ctx);
+  await t.service.refresh(other.refreshToken, ctx);
+});
+
 test('forgot/reset password revokes sessions and verifies the mailbox; change password keeps the current session', async () => {
   const t = await testAuthService({ RESEND_COOLDOWN_SEC: '0' });
   const { user } = await t.service.register({ email: 'a@example.com', password: GOOD_PASSWORD }, ctx);
