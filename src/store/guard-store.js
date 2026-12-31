@@ -16,6 +16,8 @@ export class GuardStore {
       upsert: db.prepare(`INSERT INTO login_failures (user_id, ip, failures, lockouts, locked_until, last_at) VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT (user_id, ip) DO UPDATE SET failures = excluded.failures, lockouts = excluded.lockouts, locked_until = excluded.locked_until, last_at = excluded.last_at`),
       clear: db.prepare('DELETE FROM login_failures WHERE user_id = ? AND ip = ?'),
+      failuresForUser: db.prepare('SELECT ip, failures, lockouts, locked_until, last_at FROM login_failures WHERE user_id = ? ORDER BY last_at DESC'),
+      devicesForUser: db.prepare('SELECT device, first_at, last_at FROM known_devices WHERE user_id = ? ORDER BY last_at DESC'),
       purge: db.prepare('DELETE FROM login_failures WHERE last_at < ? AND (locked_until IS NULL OR locked_until < ?)'),
       purgeUser: db.prepare('DELETE FROM login_failures WHERE user_id = ?'),
       purgeDevices: db.prepare('DELETE FROM known_devices WHERE user_id = ?'),
@@ -59,6 +61,12 @@ export class GuardStore {
 
   /** Forget a user's counters and devices. @param {string} userId */
   purgeUser(userId) { this.stmt.purgeUser.run(userId); this.stmt.purgeDevices.run(userId); }
+
+  /** Addresses with counted failures. @param {string} userId @returns {{ ip: string, failures: number, lockouts: number, locked_until: number|null, last_at: number }[]} */
+  failuresForUser(userId) { return /** @type {any} */ (this.stmt.failuresForUser.all(userId)); }
+
+  /** Known sign-in devices; `device` is a hash of the user agent. @param {string} userId @returns {{ device: string, first_at: number, last_at: number }[]} */
+  devicesForUser(userId) { return /** @type {any} */ (this.stmt.devicesForUser.all(userId)); }
 
   /** Rows idle for a day and not locked. @param {number} now */
   purge(now) { return Number(this.stmt.purge.run(now - GuardStore.MAX_LOCK_MS, now).changes) + Number(this.stmt.devicePurge.run(now - 180 * 86_400_000).changes); }

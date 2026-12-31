@@ -830,7 +830,11 @@ paths:
     get:
       operationId: atc-auth.users.export
       summary: Everything stored about one person (data-subject request)
-      description: Profile, active sessions and the security events with their addresses; never the password hash.
+      description: >-
+        Profile, every stored session (ended ones included until they are purged), passkeys, remembered and known
+        devices, failed sign-ins per address, one-time links with the address they were for, pending mails and
+        the security events with their addresses. Never password hashes, the TOTP secret, recovery codes or
+        token hashes.
       tags: [Users]
       x-stack-visibility: authenticated
       responses:
@@ -838,7 +842,7 @@ paths:
           description: OK.
           content:
             application/json:
-              schema: { type: object, required: [exportedAt, user, sessions, events], properties: { exportedAt: { type: string, format: date-time }, user: { type: object }, sessions: { type: array, items: { type: object } }, events: { type: array, items: { type: object } } } }
+              schema: { type: object, required: [exportedAt, user, sessions, passkeys, rememberedDevices, knownDevices, failedSignIns, links, pendingMails, events], properties: { exportedAt: { type: string, format: date-time }, user: { type: object }, sessions: { type: array, items: { type: object } }, passkeys: { type: array, items: { type: object } }, rememberedDevices: { type: array, items: { type: object } }, knownDevices: { type: array, items: { type: object } }, failedSignIns: { type: array, items: { type: object } }, links: { type: array, items: { type: object } }, pendingMails: { type: array, items: { type: object } }, events: { type: array, items: { type: object } } } }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/UserNotFound" }
         "429": { $ref: "#/components/responses/RateLimited" }

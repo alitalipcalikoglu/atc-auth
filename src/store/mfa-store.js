@@ -42,6 +42,7 @@ export class MfaStore {
       deviceById: db.prepare(`SELECT ${MfaStore.DEVICE_COLUMNS} FROM mfa_devices WHERE id = ?`),
       deviceTouch: db.prepare('UPDATE mfa_devices SET last_used_at = ?, ip = COALESCE(?, ip) WHERE id = ?'),
       devicesForUser: db.prepare(`SELECT ${MfaStore.DEVICE_COLUMNS} FROM mfa_devices WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC`),
+      devicesAll: db.prepare(`SELECT ${MfaStore.DEVICE_COLUMNS} FROM mfa_devices WHERE user_id = ? ORDER BY created_at DESC`),
       deviceDelete: db.prepare('DELETE FROM mfa_devices WHERE id = ? AND user_id = ?'),
       devicesClear: db.prepare('DELETE FROM mfa_devices WHERE user_id = ?'),
       devicesPurge: db.prepare('DELETE FROM mfa_devices WHERE expires_at < ?'),
@@ -155,6 +156,8 @@ export class MfaStore {
   touchDevice(id, ip, now) { this.stmt.deviceTouch.run(now, ip, id); }
   /** @param {string} userId @param {number} now @returns {DeviceRow[]} */
   devicesForUser(userId, now) { return /** @type {DeviceRow[]} */ (this.stmt.devicesForUser.all(userId, now)); }
+  /** Expired ones included, until they are purged. @param {string} userId @returns {DeviceRow[]} */
+  allDevicesForUser(userId) { return /** @type {DeviceRow[]} */ (this.stmt.devicesAll.all(userId)); }
   /** @param {string} userId @param {string} id @returns {boolean} */
   forgetDevice(userId, id) { return Number(this.stmt.deviceDelete.run(id, userId).changes) === 1; }
   /** @param {string} userId @returns {number} */

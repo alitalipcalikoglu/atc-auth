@@ -22,9 +22,11 @@ An operator can set it directly: `PATCH /v1/users/:id { "email": "..." }` (an `a
 ## A data-subject request
 
 ```bash
-curl -s -H "authorization: Bearer $KEY" $AUTH/v1/users/$ID/export      # profile, sessions, events with their addresses
+curl -s -H "authorization: Bearer $KEY" $AUTH/v1/users/$ID/export      # everything stored about the person
 curl -s -X POST -H "authorization: Bearer $KEY" $AUTH/v1/users/$ID/anonymize   # 204, irreversible; an admin key, readwrite answers 403
 ```
+
+The export has `user`, `sessions` (ended ones too, with `revokedAt`, until the cleanup removes them), `passkeys`, `rememberedDevices`, `knownDevices` (a hash of the user agent, first and last seen), `failedSignIns` (counters per address), `links` (verification, reset and address-change links with the address they were for), `pendingMails` and `events`. It never holds password hashes, the TOTP secret, recovery codes or tokens.
 
 Anonymizing keeps the row and its id (events and other services still resolve it) but removes the person: the address becomes `anonymized-<id>-<random>@anonymized.invalid`, the name, password, sessions, one-time links (with the new address of a pending change), queued mails, known devices and stored `Idempotency-Key` answers go, the account is disabled and the addresses and details in its events are cleared, also in audit events not yet forwarded. It publishes `auth.user.anonymized` (see [events](events.md)). `DELETE /v1/users/:id` (also `admin`) removes the row and all of that too, but the security events stay with their addresses until `EVENT_RETENTION_DAYS`; anonymize first when they must go at once.
 

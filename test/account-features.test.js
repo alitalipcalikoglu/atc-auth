@@ -129,3 +129,54 @@ test('every password check shares one lockout: email change and password change 
   await assert.rejects(guess(GOOD_PASSWORD), code('ACCOUNT_LOCKED'), 'password change counts and locks too');
   assert.equal(t.mailer.sent.filter((m) => m.kind === 'change').length, 0, 'no mail was sent to the attacker-chosen address');
 });
+
+test('the personal-data export covers every table that names the person, ended sessions included, and no secret', async () => {
+  const t = await testAuthService({ LOGIN_REQUIRES_VERIFIED_EMAIL: 'false' });
+  const { user } = await t.service.register({ email: 'me@example.com', password: GOOD_PASSWORD, name: 'Ada' }, ctx);
+  await t.service.register({ email: 'someone@example.com', password: GOOD_PASSWORD }, ctx);
+  const login = (/** @type {string} */ ip) => t.service.login({ email: 'me@example.com', password: GOOD_PASSWORD }, at(ip, `agent ${ip}`));
+  const gone = await login('203.0.113.1');
+  t.service.logout(gone.tokens.refreshToken, ctx);
+  t.db.prepare('UPDATE sessions SET expires_at = 1 WHERE id = ?').run((await login('203.0.113.2')).tokens.sessionId);
+  const open = await login('203.0.113.3');
+  await t.service.login({ email: 'someone@example.com', password: GOOD_PASSWORD }, at('198.51.100.9'));
+  t.mails.stop();
+  await t.service.requestEmailChange({ email: 'me@example.com', password: GOOD_PASSWORD, newEmail: 'later@example.com' }, ctx);
+  t.service.forgotPassword('me@example.com', ctx);
+  await t.service.requestEmailChange({ email: 'someone@example.com', password: GOOD_PASSWORD, newEmail: 'me@example.com' }, at('198.51.100.9'));
+  await t.service.mfaSetup(user.id, GOOD_PASSWORD, ctx);
+  const { device, token } = t.service.mfa.rememberDevice({ userId: user.id, ttlMs: 1, ip: '203.0.113.4', userAgent: 'old browser' }, 5);
+  const key = t.service.passkeys.create({ userId: user.id, credentialId: 'cred-1', publicKey: { kty: 'EC' }, alg: -7, signCount: 0, transports: ['usb'], name: 'Key', backedUp: false }, 5);
+  t.service.mfa.replaceRecoveryCodes(user.id);
+  t.service.mfa.createChallenge(user.id, 1_000, 5);
+  t.service.mfa.rememberPassword(user.id, 'old-password-hash', 5, 5);
+  t.service.passkeys.issueChallenge({ challenge: Buffer.from('c'), userId: user.id, kind: 'register', ttlMs: 1 }, 5);
+  await assert.rejects(t.service.login({ email: 'me@example.com', password: 'wrong wrong wrong' }, at('203.0.113.5')), code('INVALID_CREDENTIALS'));
+
+  const dump = t.service.exportUser(user.id);
+  assert.deepEqual(dump.sessions.map((s) => [s.ip, s.revokedAt !== null, s.id === open.tokens.sessionId]).sort(), [['203.0.113.1', true, false], ['203.0.113.2', false, false], ['203.0.113.3', false, true]]);
+  assert.deepEqual(dump.passkeys.map((p) => [p.id, p.name, p.credentialId, p.publicKey]), [[key.id, 'Key', 'cred-1', { kty: 'EC' }]]);
+  assert.deepEqual(dump.rememberedDevices.map((d) => [d.id, d.ip, d.userAgent]), [[device.id, '203.0.113.4', 'old browser']]);
+  assert.equal(dump.knownDevices.length, 3);
+  assert.deepEqual(dump.failedSignIns.map((f) => [f.ip, f.failures]), [['203.0.113.5', 1]]);
+  assert.deepEqual(dump.links.map((l) => [l.purpose, l.email]), [['verify_email', 'me@example.com']]);
+  assert.deepEqual(dump.pendingMails.map((m) => [m.kind, m.email]), [['reset_password', 'me@example.com'], ['change_email', 'later@example.com']]);
+  assert.deepEqual([dump.user.failedLogins, dump.user.recoveryCodesLeft], [1, 10]);
+
+  // No stored secret in it, and nothing about anybody else.
+  const text = JSON.stringify(dump);
+  const secrets = [open.tokens.refreshToken, token];
+  for (const [table, column] of [['users', 'password_hash'], ['password_history', 'hash'], ['sessions', 'token_hash'], ['sessions', 'family_key'], ['user_mfa', 'secret'], ['mfa_recovery_codes', 'code_hash'], ['mfa_challenges', 'token_hash'], ['mfa_devices', 'token_hash'], ['action_tokens', 'token_hash'], ['passkey_challenges', 'challenge_hash']]) {
+    const rows = /** @type {any[]} */ (t.db.prepare(`SELECT ${column} AS v FROM ${table}`).all());
+    assert.ok(rows.length > 0, table);
+    secrets.push(...rows.map((r) => String(r.v)));
+  }
+  for (const s of secrets) assert.equal(text.includes(s), false);
+  assert.equal(/someone@example|198\.51\.100\.9/.test(text), false);
+
+  // A new table that names users has to be exported, or named here with a reason.
+  const known = ['action_tokens', 'events', 'known_devices', 'login_failures', 'mail_queue', 'mfa_devices', 'passkeys', 'sessions', 'user_mfa', 'mfa_recovery_codes'];
+  const secretOnly = ['mfa_challenges', 'passkey_challenges', 'password_history'];
+  const tables = /** @type {{ name: string }[]} */ (t.db.prepare("SELECT m.name FROM sqlite_master m JOIN pragma_table_info(m.name) c ON c.name = 'user_id' WHERE m.type = 'table' AND m.name NOT LIKE 'users_fts%'").all()).map((r) => r.name);
+  assert.deepEqual(tables.sort(), [...known, ...secretOnly].sort());
+});

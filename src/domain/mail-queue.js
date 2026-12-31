@@ -81,6 +81,11 @@ export class MailQueue {
     this.mails.cancel(userId, kind);
   }
 
+  /** Pending mails about a person. @param {string} userId @param {string} email */
+  about(userId, email) {
+    return this.mails.about(userId, email);
+  }
+
   /** Forget every pending mail about a person. @param {string} userId @param {string} email */
   forget(userId, email) {
     this.mails.forget(userId, email);

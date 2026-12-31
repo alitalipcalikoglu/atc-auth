@@ -24,6 +24,7 @@ export class MailStore {
       remove: db.prepare('DELETE FROM mail_queue WHERE id = ?'),
       supersede: db.prepare('DELETE FROM mail_queue WHERE user_id = ? AND kind = ? AND id < ?'),
       cancel: db.prepare('DELETE FROM mail_queue WHERE user_id = ? AND kind = ?'),
+      about: db.prepare(`SELECT ${C} FROM mail_queue WHERE user_id = ? OR (user_id IS NULL AND email = ?) ORDER BY id DESC`),
       forget: db.prepare('DELETE FROM mail_queue WHERE user_id = ? OR email = ?'),
       count: db.prepare('SELECT COUNT(*) AS n FROM mail_queue'),
     };
@@ -50,6 +51,8 @@ export class MailStore {
   supersede(userId, kind, id) { this.stmt.supersede.run(userId, kind, id); }
   /** @param {string} userId @param {MailKind} kind */
   cancel(userId, kind) { this.stmt.cancel.run(userId, kind); }
+  /** A person's rows; one another account asked for to this address is not theirs. @param {string} userId @param {string} email @returns {MailRow[]} */
+  about(userId, email) { return /** @type {MailRow[]} */ (this.stmt.about.all(userId, email)); }
   /** Every row about a person, resolved or not (erasure). @param {string} userId @param {string} email */
   forget(userId, email) { this.stmt.forget.run(userId, email); }
   count() { return Number(/** @type {{ n: number }} */ (this.stmt.count.get()).n); }

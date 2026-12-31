@@ -62,7 +62,7 @@ Errors are JSON: `{ "error": { "code", "message", "details?" } }`. `423` and `42
 | GET | `/v1/users` | List (`limit`, `cursor`), look up `?email=`, or search `?q=` (name or e-mail prefix/substring, case-insensitive, 3+ characters, same cursor). |
 | GET / PATCH / DELETE | `/v1/users/:id` | Read; update `{ name?, email?, status?, mustChangePassword?, password? }` (disabling revokes sessions; `email`, `mustChangePassword` and `password` need `admin`: a new `email` is unverified until confirmed, `mustChangePassword: true` or a temporary `password` sign the user out everywhere and mail them); hard delete (`admin`). |
 | POST | `/v1/users/:id/unlock` | `admin`: clear the account lock and every address lock now. Event `user.unlocked`, audit `atc-auth.user.unlock`. |
-| GET | `/v1/users/:id/export` | Everything stored about the person (profile, sessions, events with addresses). |
+| GET | `/v1/users/:id/export` | Everything stored about the person: profile, every stored session (ended ones too), passkeys, remembered and known devices, failed sign-ins per address, links, pending mails and events with their addresses. No secrets (password, tokens, TOTP, recovery codes). |
 | POST | `/v1/users/:id/anonymize` | `admin`: erase the person from every table, keep the row and id. Irreversible. |
 | GET / DELETE | `/v1/users/:id/sessions` | Active sessions; revoke all. |
 | DELETE | `/v1/users/:id/sessions/:sid` | Revoke one session. |

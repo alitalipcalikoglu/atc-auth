@@ -717,16 +717,26 @@ export class AuthService {
   // ---------------------------------------------------------------- personal data
 
   /**
-   * Everything stored about one person, for a data-subject request: profile, sessions, security events.
+   * Everything stored about one person, for a data-subject request: the profile and every table that names
+   * them, ended sessions included as long as they are kept. Left out are the secrets that prove who they
+   * are (password hashes, the TOTP secret, recovery codes, token hashes and keys), which are no
+   * information about them, and copies of what is listed here (audit outbox, stored idempotent answers).
    * @param {string} userId
    */
   exportUser(userId) {
     const user = this.#requireUser(userId);
     const iso = (/** @type {number|null} */ ms) => (ms === null ? null : new Date(ms).toISOString());
+    const ip = (/** @type {string|null} */ addr) => (addr === 'unknown' ? null : addr);
     return {
       exportedAt: new Date(this.now()).toISOString(),
-      user: { id: user.id, email: user.email, name: user.name, status: user.status, emailVerifiedAt: iso(user.email_verified_at), passwordChangedAt: iso(user.password_changed_at), createdAt: iso(user.created_at), updatedAt: iso(user.updated_at), mfaEnabled: user.mfa_enabled_at !== null, mfaEnabledAt: iso(user.mfa_enabled_at) },
-      sessions: this.sessions.activeForUser(userId, this.now()).map((x) => ({ id: x.id, ip: x.ip, userAgent: x.user_agent, createdAt: iso(x.created_at), lastUsedAt: iso(x.last_used_at), expiresAt: iso(x.expires_at) })),
+      user: { id: user.id, email: user.email, name: user.name, status: user.status, emailVerifiedAt: iso(user.email_verified_at), passwordChangedAt: iso(user.password_changed_at), mustChangePassword: user.must_change_password === 1, failedLogins: user.failed_logins, lockedUntil: iso(user.locked_until), createdAt: iso(user.created_at), updatedAt: iso(user.updated_at), mfaEnabled: user.mfa_enabled_at !== null, mfaEnabledAt: iso(user.mfa_enabled_at), recoveryCodesLeft: this.mfa.recoveryCodesLeft(userId) },
+      sessions: this.sessions.allForUser(userId).map((x) => ({ id: x.id, ip: x.ip, userAgent: x.user_agent, createdAt: iso(x.created_at), lastUsedAt: iso(x.last_used_at), expiresAt: iso(x.expires_at), revokedAt: iso(x.revoked_at) })),
+      passkeys: this.passkeys.forUser(userId).map((p) => ({ id: p.id, name: p.name, credentialId: p.credential_id, publicKey: JSON.parse(p.public_key), transports: JSON.parse(p.transports), signCount: p.sign_count, backedUp: p.backed_up === 1, createdAt: iso(p.created_at), lastUsedAt: iso(p.last_used_at) })),
+      rememberedDevices: this.mfa.allDevicesForUser(userId).map((d) => ({ id: d.id, ip: d.ip, userAgent: d.user_agent, createdAt: iso(d.created_at), lastUsedAt: iso(d.last_used_at), expiresAt: iso(d.expires_at) })),
+      knownDevices: this.guard.devicesForUser(userId).map((d) => ({ userAgentHash: d.device, firstAt: iso(d.first_at), lastAt: iso(d.last_at) })),
+      failedSignIns: this.guard.failuresForUser(userId).map((f) => ({ ip: ip(f.ip), failures: f.failures, lockouts: f.lockouts, lockedUntil: iso(f.locked_until), lastAt: iso(f.last_at) })),
+      links: this.tokens.forUser(userId).map((l) => ({ purpose: l.purpose, email: l.payload, createdAt: iso(l.created_at), expiresAt: iso(l.expires_at), usedAt: iso(l.used_at) })),
+      pendingMails: this.mails.about(userId, user.email).map((m) => ({ kind: m.kind, email: m.email, ip: m.ip, createdAt: iso(m.created_at), expiresAt: iso(m.expires_at) })),
       events: this.#allEvents(userId).map((e) => ({ type: e.type, ip: e.ip, meta: e.meta ? JSON.parse(e.meta) : null, at: iso(e.at) })),
     };
   }
